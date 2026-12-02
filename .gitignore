@@ -1,0 +1,16 @@
+# Build artifacts
+/target/
+
+# Local reverse-engineering inputs, upstream clone, derived dumps, docs, and RE scripts
+/.local-re/
+/docs/
+/tools/re/
+
+# Runtime patcher state and temporary staging files
+/.ap-patcher-state/
+*.ap_tmp
+.ap-patcher.lock
+
+# Python bytecode caches
+__pycache__/
+*.pyc

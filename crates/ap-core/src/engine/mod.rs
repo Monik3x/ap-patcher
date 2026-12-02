@@ -1,0 +1,663 @@
+mod baseline;
+mod bundles;
+mod repack;
+mod tables;
+
+use crate::catalog::{
+    default_user_game_cache_dir, CatalogIndex, CommunityLanguagePack, PatchMapping,
+};
+use crate::channel::LoadedDataPack;
+use crate::codec::{decode_protected_metadata, extract_game_keys, GameKeys};
+use crate::error::{PatchError, Result};
+use crate::hash::sha256_hex;
+use crate::news::NewsApplyOutcome;
+use crate::settings::{
+    read_async_shaders, restore_taa, write_disable_taa, MemoryPrefsStore, PrefsStore,
+};
+use crate::sources::TranslationOverlay;
+use crate::tx::{InstallReceipt, StagedFile, TransactionManager};
+use crate::yooasset::load_package_manifest;
+use baseline::BundleWorkspace;
+use bundles::{
+    patch_full_text_camera, patch_graphics, patch_packed_csvs, patch_static_ui,
+    patch_ui_layouts_and_optional_mods,
+};
+use repack::{
+    apply_news_cache, plan_taa_backups, stage_boot_config, stage_dirty_bundles_and_manifests,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tables::{patch_gameplay_and_vstrings, patch_resources_assets};
+
+/// User-selectable mods and optional features.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchOptions {
+    pub enable_ui_layouts: bool,
+    pub enable_graphics: bool,
+    pub enable_full_text: bool,
+    pub enable_news_cache: bool,
+    pub async_shaders: bool,
+    pub disable_taa: bool,
+    pub mob_distance_increase: Option<u16>,
+    /// Declarative optional mod features from `mapping.json` (see `catalog::KNOWN_MOD_FEATURES`).
+    pub optional_features: Vec<String>,
+}
+
+impl Default for PatchOptions {
+    fn default() -> Self {
+        Self {
+            enable_ui_layouts: true,
+            enable_graphics: true,
+            enable_full_text: false,
+            enable_news_cache: false,
+            async_shaders: false,
+            disable_taa: false,
+            mob_distance_increase: None,
+            optional_features: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallStatus {
+    pub game_root: PathBuf,
+    pub valid_game_layout: bool,
+    pub assembly_sha256: Option<String>,
+    pub async_shaders: bool,
+    pub interrupted_transaction: bool,
+    pub installed_receipt: Option<InstallReceipt>,
+    pub packages: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub language: String,
+    #[serde(default)]
+    pub source: String,
+    pub gameplay_replaced: usize,
+    pub gameplay_total: usize,
+    pub vstrings_appended: usize,
+    pub static_ui_replaced: usize,
+    pub startup_replaced: usize,
+    pub csv_replaced: usize,
+    pub sdk_replaced: usize,
+    pub ui_layout_fields_patched: usize,
+    pub optional_mod_fields_patched: usize,
+    pub graphics_replaced: usize,
+    pub full_text_hooked: bool,
+    pub mob_distance_value: Option<i32>,
+    pub taa_disabled: bool,
+    pub news: NewsApplyOutcome,
+    pub files_committed: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub fraction: f32,
+    pub message: String,
+}
+
+pub struct PatchEngine {
+    pub game_root: PathBuf,
+    pub state_dir: PathBuf,
+    /// Optional override for the game's `LocalLow/YostarJP/AzurPromiliaJP` user cache directory
+    /// (used for `HTTPCache/Library` and `CodeRes/HybridCLR/HotfixDlls`). Defaults to
+    /// `default_user_game_cache_dir()` when `None`.
+    pub user_cache_dir: Option<PathBuf>,
+}
+
+impl PatchEngine {
+    pub fn new(game_root: impl AsRef<Path>, state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            game_root: game_root.as_ref().to_path_buf(),
+            state_dir: state_dir.as_ref().to_path_buf(),
+            user_cache_dir: None,
+        }
+    }
+
+    pub fn with_user_cache_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.user_cache_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn resolved_user_cache_dir(&self) -> Result<PathBuf> {
+        match &self.user_cache_dir {
+            Some(p) => Ok(p.clone()),
+            None => default_user_game_cache_dir(),
+        }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.game_root.join("AzurPromiliaJP_Data")
+    }
+
+    pub fn tx(&self) -> TransactionManager {
+        TransactionManager::new(&self.game_root, &self.state_dir)
+    }
+
+    /// Inspect an installation directory without modifying any files.
+    pub fn inspect_status(&self) -> Result<InstallStatus> {
+        let data_dir = self.data_dir();
+        let app_info = data_dir.join("app.info");
+        let assembly = self.game_root.join("GameAssembly.dll");
+        let valid_game_layout = data_dir.is_dir() && (app_info.is_file() || assembly.is_file());
+        let assembly_sha256 = if assembly.is_file() {
+            Some(sha256_hex(&fs::read(&assembly)?))
+        } else {
+            None
+        };
+        let async_shaders = read_async_shaders(&data_dir.join("boot.config")).unwrap_or(false);
+        let tx = self.tx();
+        let interrupted_transaction = tx.has_interrupted_transaction();
+        let installed_receipt = tx.load_receipt()?;
+
+        let mut packages = BTreeMap::new();
+        for pkg in [
+            "raw_base_package",
+            "default_package",
+            "static_package",
+            "raw_streaming_package",
+            "raw_nostreaming_package",
+        ] {
+            if let Ok(m) = load_package_manifest(&data_dir, pkg) {
+                packages.insert(pkg.to_string(), m.manifest.package_version);
+            }
+        }
+
+        Ok(InstallStatus {
+            game_root: self.game_root.clone(),
+            valid_game_layout,
+            assembly_sha256,
+            async_shaders,
+            interrupted_transaction,
+            installed_receipt,
+            packages,
+        })
+    }
+
+    /// Resolve `GameAssembly.dll` + `global-metadata.dat` via `mapping.profiles` and extract runtime keys
+    /// alongside the verified `GameAssembly.dll` SHA-256.
+    pub fn extract_keys_with_assembly_sha(
+        &self,
+        mapping: &PatchMapping,
+    ) -> Result<(GameKeys, String)> {
+        let asm_path = self.game_root.join("GameAssembly.dll");
+        let meta_path = self
+            .data_dir()
+            .join("il2cpp_data")
+            .join("Metadata")
+            .join("global-metadata.dat");
+        let asm_bytes = fs::read(&asm_path)
+            .map_err(|_| PatchError::MissingContent(format!("missing {}", asm_path.display())))?;
+        let meta_bytes = fs::read(&meta_path)
+            .map_err(|_| PatchError::MissingContent(format!("missing {}", meta_path.display())))?;
+        let asm_sha = sha256_hex(&asm_bytes);
+
+        let profile = mapping
+            .profiles
+            .iter()
+            .find(|p| p.assembly_sha256 == asm_sha)
+            .ok_or_else(|| {
+                PatchError::Unsupported(format!(
+                    "GameAssembly.dll SHA-256 ({asm_sha}) does not match any supported profile in mapping.json"
+                ))
+            })?;
+
+        let decoded_meta = decode_protected_metadata(&asm_bytes, &meta_bytes, profile.dispatch)?;
+        let keys = extract_game_keys(&decoded_meta, profile)?;
+        Ok((keys, asm_sha))
+    }
+
+    pub fn extract_keys(&self, mapping: &PatchMapping) -> Result<GameKeys> {
+        self.extract_keys_with_assembly_sha(mapping).map(|(k, _)| k)
+    }
+
+    /// Execute a full transactional patch pass using the platform default PlayerPrefs store
+    /// (Windows Registry HKCU on Windows when `disable_taa` is requested or being undone).
+    pub fn apply(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&CommunityLanguagePack>,
+        opts: &PatchOptions,
+    ) -> Result<ApplyReport> {
+        self.apply_with_progress(pack, overlay, opts, |_| {})
+    }
+
+    /// Execute a full transactional patch pass accepting either a Lani27 `CommunityLanguagePack`
+    /// or a synced `ExternalSourcePack` overlay.
+    pub fn apply_with_overlay(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&TranslationOverlay>,
+        opts: &PatchOptions,
+    ) -> Result<ApplyReport> {
+        self.apply_with_overlay_and_progress(pack, overlay, opts, |_| {})
+    }
+
+    pub fn apply_with_progress<F>(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&CommunityLanguagePack>,
+        opts: &PatchOptions,
+        on_progress: F,
+    ) -> Result<ApplyReport>
+    where
+        F: FnMut(ProgressEvent),
+    {
+        let wrapped = overlay.cloned().map(TranslationOverlay::Community);
+        self.apply_with_overlay_and_progress(pack, wrapped.as_ref(), opts, on_progress)
+    }
+
+    pub fn apply_with_overlay_and_progress<F>(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&TranslationOverlay>,
+        opts: &PatchOptions,
+        on_progress: F,
+    ) -> Result<ApplyReport>
+    where
+        F: FnMut(ProgressEvent),
+    {
+        #[cfg(windows)]
+        {
+            let prior_has_taa = self
+                .tx()
+                .load_receipt()?
+                .and_then(|r| r.taa_backup)
+                .is_some();
+            if opts.disable_taa || prior_has_taa {
+                let mut reg = crate::settings::WindowsRegistryPrefsStore::yostar_jp();
+                return self.apply_with_prefs_overlay_and_progress(
+                    pack,
+                    overlay,
+                    opts,
+                    Some(&mut reg),
+                    on_progress,
+                );
+            }
+        }
+        let none_store: Option<&mut MemoryPrefsStore> = None;
+        self.apply_with_prefs_overlay_and_progress(pack, overlay, opts, none_store, on_progress)
+    }
+
+    /// Execute a full transactional patch pass with an explicit `PrefsStore` under a single
+    /// OS-owned operation lock, persisting file AND settings recovery data into the WAL journal
+    /// before mutating any file, `boot.config`, or registry value.
+    pub fn apply_with_prefs<S: PrefsStore>(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&CommunityLanguagePack>,
+        opts: &PatchOptions,
+        prefs: Option<&mut S>,
+    ) -> Result<ApplyReport> {
+        self.apply_with_prefs_and_progress(pack, overlay, opts, prefs, |_| {})
+    }
+
+    pub fn apply_with_prefs_and_progress<S: PrefsStore, F>(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&CommunityLanguagePack>,
+        opts: &PatchOptions,
+        prefs: Option<&mut S>,
+        on_progress: F,
+    ) -> Result<ApplyReport>
+    where
+        F: FnMut(ProgressEvent),
+    {
+        let wrapped = overlay.cloned().map(TranslationOverlay::Community);
+        self.apply_with_prefs_overlay_and_progress(pack, wrapped.as_ref(), opts, prefs, on_progress)
+    }
+
+    pub fn apply_with_prefs_overlay_and_progress<S: PrefsStore, F>(
+        &self,
+        pack: &LoadedDataPack,
+        overlay: Option<&TranslationOverlay>,
+        opts: &PatchOptions,
+        mut prefs: Option<&mut S>,
+        mut on_progress: F,
+    ) -> Result<ApplyReport>
+    where
+        F: FnMut(ProgressEvent),
+    {
+        let mut report_progress = |fraction: f32, msg: &str| {
+            on_progress(ProgressEvent {
+                fraction,
+                message: msg.to_string(),
+            });
+        };
+
+        report_progress(0.02, "Acquiring lock and validating patch options...");
+        let tx = self.tx();
+        let lock = tx.acquire_lock()?;
+        if tx.has_interrupted_transaction() {
+            return Err(PatchError::Recovery(
+                "Interrupted transaction detected; run recover first".into(),
+            ));
+        }
+
+        // Validate every requested optional mod feature up front against `mapping.optional_mods` (current scope).
+        let available_features: BTreeSet<&str> = pack
+            .mapping
+            .optional_mods
+            .iter()
+            .filter(|m| m.scope.as_deref().unwrap_or("current") == "current")
+            .map(|m| m.feature.as_str())
+            .collect();
+        for feat in &opts.optional_features {
+            if !available_features.contains(feat.as_str()) {
+                return Err(PatchError::Mod(format!(
+                    "unknown or unsupported optional mod feature '{feat}'"
+                )));
+            }
+        }
+
+        let prior_receipt = tx.load_receipt()?;
+        report_progress(0.05, "Building translation catalog index...");
+        let mut catalog_idx = CatalogIndex::build_with_overlay(&pack.catalog, overlay)?;
+        report_progress(
+            0.10,
+            "Decoding IL2CPP metadata and extracting runtime keys...",
+        );
+        let (keys, assembly_sha256) = self.extract_keys_with_assembly_sha(&pack.mapping)?;
+        let data_dir = self.data_dir();
+
+        let mut staged: Vec<StagedFile> = Vec::new();
+
+        // Track gameplay binding keys referenced by UI layouts/graphics so external overlays
+        // preserve matching layouts/artwork instead of skipping them blindly.
+        let mut bound_gameplay_keys = std::collections::HashSet::new();
+        if catalog_idx.has_external_overlay() {
+            for b in pack
+                .mapping
+                .ui_layouts
+                .iter()
+                .flat_map(|u| &u.bindings)
+                .chain(pack.catalog.graphics.iter().flat_map(|g| &g.bindings))
+            {
+                if b.table == "gameplay" {
+                    bound_gameplay_keys.insert(b.key.clone());
+                }
+            }
+        }
+
+        // 1 & 2. Bootstrap VString pool and patch gameplay tables + mob distance.
+        let tables_out = patch_gameplay_and_vstrings(
+            &tx,
+            &self.game_root,
+            &data_dir,
+            prior_receipt.as_ref(),
+            &pack.mapping,
+            &keys,
+            &catalog_idx,
+            &bound_gameplay_keys,
+            opts,
+            &mut staged,
+            &mut report_progress,
+        )?;
+        catalog_idx.set_resolved_gameplay_bindings(tables_out.resolved_gameplay_bindings);
+        let vpool = tables_out.vpool;
+
+        // 2b. Patch `resources.assets` preserving exact launcher-checked byte size.
+        report_progress(0.40, "Patching resources.assets (startup & SDK strings)...");
+        let (startup_replaced, sdk_replaced) =
+            patch_resources_assets(&tx, &self.game_root, &data_dir, &catalog_idx, &mut staged)?;
+
+        // 3. Load packed UnityFS package manifests and patch bundles.
+        let mut workspace = BundleWorkspace::load(
+            &tx,
+            &self.game_root,
+            &data_dir,
+            prior_receipt.as_ref(),
+            keys.bundle_aes128_key,
+        )?;
+
+        let csv_replaced = patch_packed_csvs(&mut workspace, &pack.mapping, &vpool, &catalog_idx)?;
+
+        report_progress(0.48, "Patching packed CSV and static UI text bundles...");
+        let static_ui_replaced =
+            patch_static_ui(&mut workspace, &pack.mapping, &vpool, &catalog_idx)?;
+
+        report_progress(0.55, "Patching UI layouts and optional mods...");
+        let ui_and_mods = patch_ui_layouts_and_optional_mods(
+            &mut workspace,
+            &pack.mapping,
+            &vpool,
+            &catalog_idx,
+            opts,
+        )?;
+
+        let mut graphics_replaced = 0usize;
+        let mut artwork_bundles = std::collections::HashSet::new();
+        if opts.enable_graphics {
+            report_progress(0.60, "Patching English UI artwork textures...");
+            let (count, bundles) =
+                patch_graphics(&mut workspace, &pack.catalog, &vpool, &catalog_idx)?;
+            graphics_replaced = count;
+            artwork_bundles = bundles;
+        }
+
+        let full_text_hooked = if opts.enable_full_text {
+            let user_cache = self.resolved_user_cache_dir()?;
+            patch_full_text_camera(
+                &mut workspace,
+                &pack.mapping,
+                &vpool,
+                &assembly_sha256,
+                &user_cache,
+            )?;
+            true
+        } else {
+            false
+        };
+
+        // 4. Rebuild dirty UnityFS bundles and stage packs/manifests.
+        stage_dirty_bundles_and_manifests(
+            workspace,
+            &self.game_root,
+            &data_dir,
+            &artwork_bundles,
+            &mut staged,
+            &mut report_progress,
+        )?;
+
+        // 4b. Stage `boot.config` preserving launcher-checked file size.
+        let prev_async_shaders = stage_boot_config(&tx, opts.async_shaders, &mut staged)?;
+
+        // 5. Capture active TAA backup read-only before writing the WAL journal.
+        let taa_plan = plan_taa_backups(
+            prior_receipt.as_ref(),
+            opts.disable_taa,
+            prefs.as_deref(),
+            &keys.prefs_xor_key,
+        )?;
+
+        // 6. Phase 1: Persist WAL journal (files + boot.config + TAA backups) BEFORE any mutation.
+        report_progress(
+            0.92,
+            &format!(
+                "Backing up originals and staging {} file(s)...",
+                staged.len()
+            ),
+        );
+        let prep = tx.begin_transaction_locked(
+            &lock,
+            &staged,
+            prev_async_shaders,
+            taa_plan.journal_backup.clone(),
+            taa_plan.switched_prior_backup.clone(),
+            taa_plan.receipt_backup,
+        )?;
+
+        // 7. Phase 2: Apply all staged files (including boot.config) and TAA mutations under the lock.
+        report_progress(
+            0.95,
+            &format!("Committing {} patched file(s) atomically...", staged.len()),
+        );
+        tx.apply_files_locked(&lock, &prep, &staged)?;
+
+        let taa_disabled = if opts.disable_taa {
+            let store = prefs.as_deref_mut().unwrap();
+            if let Some(old_acct) = &taa_plan.switched_prior_backup {
+                restore_taa(store, old_acct)?;
+            }
+            let bak = taa_plan.journal_backup.as_ref().unwrap();
+            write_disable_taa(store, bak, &keys.prefs_xor_key)?;
+            true
+        } else {
+            if let (Some(prev_bak), Some(store)) = (&taa_plan.journal_backup, prefs) {
+                restore_taa(store, prev_bak)?;
+            }
+            false
+        };
+
+        // 8. Phase 3: Publish receipt derived strictly from verified applied features and clear WAL.
+        let mut active_mods: Vec<String> =
+            ui_and_mods.applied_optional_features.into_iter().collect();
+        if full_text_hooked {
+            active_mods.push("full_text_camera_hook".into());
+        }
+        if opts.async_shaders {
+            active_mods.push("async_shaders".into());
+        }
+        if taa_disabled {
+            active_mods.push("disable_taa".into());
+        }
+
+        let receipt = tx.finalize_transaction_with_source_locked(
+            &lock,
+            prep,
+            &catalog_idx.language,
+            Some(&catalog_idx.source_id),
+            &pack.mapping.revision,
+            &pack.catalog_gz_sha256,
+            &pack.mapping_sha256,
+            active_mods,
+            opts.mob_distance_increase,
+            opts.async_shaders,
+        )?;
+
+        // 9. Optional News cache written into HTTPCache (non-fatal to committed game patches).
+        let news = if opts.enable_news_cache {
+            report_progress(
+                0.98,
+                "Translating public JP announcements into HTTPCache...",
+            );
+            apply_news_cache(pack.news.as_ref(), self.resolved_user_cache_dir())
+        } else {
+            NewsApplyOutcome::default()
+        };
+
+        report_progress(1.0, "Patch complete.");
+        Ok(ApplyReport {
+            language: catalog_idx.language,
+            source: catalog_idx.source_id,
+            gameplay_replaced: tables_out.gp_stats.replaced_rows,
+            gameplay_total: tables_out.gp_stats.total_rows,
+            vstrings_appended: tables_out.gp_stats.appended_vstrings,
+            static_ui_replaced,
+            startup_replaced,
+            csv_replaced,
+            sdk_replaced,
+            ui_layout_fields_patched: ui_and_mods.ui_layout_fields_patched,
+            optional_mod_fields_patched: ui_and_mods.optional_mod_fields_patched,
+            graphics_replaced,
+            full_text_hooked,
+            mob_distance_value: tables_out.mob_distance_value,
+            taa_disabled,
+            news,
+            files_committed: receipt.files.len(),
+        })
+    }
+
+    pub fn restore(&self) -> Result<usize> {
+        #[cfg(windows)]
+        {
+            if self
+                .tx()
+                .load_receipt()?
+                .and_then(|r| r.taa_backup)
+                .is_some()
+            {
+                let mut reg = crate::settings::WindowsRegistryPrefsStore::yostar_jp();
+                return self.restore_with_prefs(Some(&mut reg));
+            }
+        }
+        let none_store: Option<&mut MemoryPrefsStore> = None;
+        self.restore_with_prefs(none_store)
+    }
+
+    /// Restore all files (including `boot.config`) and TAA settings under a single lock,
+    /// retaining the receipt until BOTH succeed.
+    pub fn restore_with_prefs<S: PrefsStore>(&self, prefs: Option<&mut S>) -> Result<usize> {
+        let tx = self.tx();
+        let lock = tx.acquire_lock()?;
+        let (count, receipt) = tx.restore_files_locked(&lock)?;
+
+        if let Some(taa_bak) = &receipt.taa_backup {
+            let store = prefs.ok_or_else(|| {
+                PatchError::Settings(
+                    "receipt contains TAA backup but PlayerPrefs store is unavailable".into(),
+                )
+            })?;
+            restore_taa(store, taa_bak)?;
+        }
+
+        tx.finalize_restore_locked(&lock)?;
+        Ok(count)
+    }
+
+    pub fn recover(&self) -> Result<usize> {
+        #[cfg(windows)]
+        {
+            let j = self.tx().load_journal()?;
+            let r = self.tx().load_receipt()?;
+            let needs_taa = j
+                .as_ref()
+                .map(|x| x.taa_backup.is_some() || x.prior_taa_backup.is_some())
+                .unwrap_or(false)
+                || r.as_ref().and_then(|x| x.taa_backup.as_ref()).is_some();
+            if needs_taa {
+                let mut reg = crate::settings::WindowsRegistryPrefsStore::yostar_jp();
+                return self.recover_with_prefs(Some(&mut reg));
+            }
+        }
+        let none_store: Option<&mut MemoryPrefsStore> = None;
+        self.recover_with_prefs(none_store)
+    }
+
+    /// Recover interrupted files (including `boot.config`) and TAA settings under a single lock,
+    /// retaining journal/receipt until BOTH file and settings recovery succeed.
+    pub fn recover_with_prefs<S: PrefsStore>(&self, mut prefs: Option<&mut S>) -> Result<usize> {
+        let tx = self.tx();
+        let lock = tx.acquire_lock()?;
+        let (count, journal, stale_receipt) = tx.recover_files_locked(&lock)?;
+
+        let taa_bak = journal
+            .taa_backup
+            .as_ref()
+            .or_else(|| stale_receipt.as_ref().and_then(|r| r.taa_backup.as_ref()));
+        if let Some(bak) = taa_bak {
+            let store = prefs.as_deref_mut().ok_or_else(|| {
+                PatchError::Settings(
+                    "interrupted transaction contains TAA backup but PlayerPrefs store is unavailable"
+                        .into(),
+                )
+            })?;
+            restore_taa(store, bak)?;
+        }
+        if let Some(prior_bak) = journal.prior_taa_backup.as_ref() {
+            let store = prefs.ok_or_else(|| {
+                PatchError::Settings(
+                    "interrupted transaction contains prior-account TAA backup but PlayerPrefs store is unavailable"
+                        .into(),
+                )
+            })?;
+            restore_taa(store, prior_bak)?;
+        }
+
+        tx.finalize_recover_locked(&lock)?;
+        Ok(count)
+    }
+}

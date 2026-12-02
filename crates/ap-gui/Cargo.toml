@@ -1,0 +1,16 @@
+[package]
+name = "ap-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native egui desktop interface for the Azur Promilia clean-room multi-language patcher"
+
+[[bin]]
+name = "ap-patch-gui"
+path = "src/main.rs"
+
+[dependencies]
+ap-core = { path = "../ap-core" }
+eframe.workspace = true
+rfd.workspace = true

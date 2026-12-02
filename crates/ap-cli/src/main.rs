@@ -1,0 +1,577 @@
+mod inspect;
+
+use ap_core::catalog::{default_state_dir, DataPackSummary};
+use ap_core::channel::{
+    download_data_pack, fetch_channel, fetch_languages, load_channel_file, load_data_pack_file,
+    DEFAULT_CHANNEL_URL, DEFAULT_LANGUAGES_URL,
+};
+use ap_core::engine::{PatchEngine, PatchOptions};
+use ap_core::news::verify_live_news;
+use ap_core::selftest::run_synthetic_self_test;
+use ap_core::sources::{
+    default_source_pack_filename, load_overlay_file, sync_source, TranslationSourceId,
+    KNOWN_TRANSLATION_SOURCES,
+};
+use clap::{Parser, Subcommand};
+use inspect::{run_inspect, InspectCommand};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::str::FromStr;
+
+#[derive(Parser)]
+#[command(
+    name = "ap-patch",
+    version,
+    about = "Clean-room open-source multi-language patcher & mod manager for Azur Promilia (JP PC)"
+)]
+struct Cli {
+    /// Emit machine-readable JSON where supported
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect a game installation and patcher state directory
+    Status {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List all supported translation sources, languages, licenses, and sync methods
+    Sources,
+    /// Fetch channel/source metadata and optionally download verified packs into --out-dir
+    Sync {
+        /// Translation source to sync (lani27, kibotl, ph1-st, kowa-lski, ruza-lang)
+        #[arg(long, default_value = "lani27")]
+        source: String,
+        /// Target language code (e.g. en, ru, id, es, fr, pt-BR, or 'all' when --out-dir is set)
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long, default_value = DEFAULT_CHANNEL_URL)]
+        channel_url: String,
+        #[arg(long, default_value = DEFAULT_LANGUAGES_URL)]
+        languages_url: String,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Parse and cryptographically verify an english-data.zip (catalog, mapping, graphics, news)
+    VerifyData {
+        #[arg(long)]
+        zip: PathBuf,
+        #[arg(long)]
+        channel: Option<PathBuf>,
+    },
+    /// Fetch live JP public news endpoints and verify byte-range SHA-256 splicing
+    VerifyNews {
+        #[arg(long)]
+        zip: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+    /// Apply translations and selected mods transactionally
+    Apply {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        user_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        zip: PathBuf,
+        /// Path to a community (.language-pack.json.gz) or external (.source-pack.json.gz) overlay
+        #[arg(long)]
+        lang_pack: Option<PathBuf>,
+        /// Select a synced translation source by ID (lani27, kibotl, ph1-st, kowa-lski, ruza-lang)
+        #[arg(long)]
+        source: Option<String>,
+        /// Select a synced language for --source (defaults to the source's default language)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Directory containing synced source/language packs (defaults to the --zip parent folder)
+        #[arg(long)]
+        packs_dir: Option<PathBuf>,
+        #[arg(long = "mod")]
+        mods: Vec<String>,
+        #[arg(long)]
+        mob_distance: Option<u16>,
+        #[arg(long)]
+        async_shaders: bool,
+        #[arg(long)]
+        disable_taa: bool,
+        #[arg(long)]
+        full_text: bool,
+        #[arg(long)]
+        news: bool,
+        #[arg(long)]
+        no_ui_layouts: bool,
+        #[arg(long)]
+        no_graphics: bool,
+    },
+    /// Restore byte-exact Japanese game files from the patcher receipt
+    Restore {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Recover from an interrupted patch transaction journal
+    Recover {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Run a complete synthetic end-to-end round-trip verification (no official client required)
+    SelfTest,
+    /// Inspect bundles, LRGB1001 table headers, and launcher manifest.json sizes
+    Inspect {
+        #[command(subcommand)]
+        cmd: InspectCommand,
+    },
+}
+
+fn run(cli: Cli) -> ap_core::error::Result<()> {
+    match cli.cmd {
+        Command::Status {
+            game_dir,
+            state_dir,
+        } => {
+            let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
+            let engine = PatchEngine::new(&game_dir, &st);
+            let status = engine.inspect_status()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("Game root:       {}", status.game_root.display());
+                println!("Valid layout:    {}", status.valid_game_layout);
+                println!("Async shaders:   {}", status.async_shaders);
+                println!("Interrupted tx:  {}", status.interrupted_transaction);
+                println!("Packages:        {:?}", status.packages);
+                if let Some(r) = &status.installed_receipt {
+                    let src = r.source.as_deref().unwrap_or("lani27");
+                    println!(
+                        "Installed patch: source={} lang={} rev={} files={}",
+                        src,
+                        r.language,
+                        r.data_revision,
+                        r.files.len()
+                    );
+                } else {
+                    println!("Installed patch: none (clean JP)");
+                }
+            }
+        }
+        Command::Sources => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(KNOWN_TRANSLATION_SOURCES)?
+                );
+            } else {
+                println!(
+                    "Supported translation sources ({}):",
+                    KNOWN_TRANSLATION_SOURCES.len()
+                );
+                for desc in KNOWN_TRANSLATION_SOURCES {
+                    println!();
+                    println!("  {} — {}", desc.id, desc.name);
+                    println!("    Languages: {}", desc.languages.join(", "));
+                    println!("    Repo:      {}", desc.repo_url);
+                    println!("    License:   {}", desc.license);
+                    println!("    Sync:      {}", desc.sync_method);
+                    println!("    Summary:   {}", desc.summary);
+                    println!("    Note:      {}", desc.caveat);
+                }
+            }
+        }
+        Command::Sync {
+            source,
+            lang,
+            channel_url,
+            languages_url,
+            out_dir,
+        } => {
+            let source_id = TranslationSourceId::from_str(&source)?;
+            let is_default_lani_sync = source_id == TranslationSourceId::Lani27 && lang.is_none();
+
+            if is_default_lani_sync {
+                let channel = fetch_channel(&channel_url)?;
+                let languages = fetch_languages(&languages_url)?;
+                if let Some(dir) = out_dir {
+                    let zip_dest = dir.join("english-data.zip");
+                    let loaded = download_data_pack(&channel, &zip_dest)?;
+                    let summary = DataPackSummary::from_parts(
+                        &loaded.catalog,
+                        &loaded.mapping,
+                        loaded.news.as_ref(),
+                    )?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "channel": channel,
+                                "languages": languages,
+                                "downloaded_zip": zip_dest,
+                                "summary": summary
+                            }))?
+                        );
+                    } else {
+                        println!("Synced data version: {}", channel.data.version);
+                        println!("Saved verified zip:  {}", zip_dest.display());
+                        println!(
+                            "Catalog entries:     {} ({:?})",
+                            summary.total_entries, summary.entries_by_table
+                        );
+                        println!(
+                            "Hosted languages:    {}",
+                            languages
+                                .languages
+                                .keys()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                } else if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "channel": channel,
+                            "languages": languages
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Channel state:    {} (seq {})",
+                        channel.state, channel.sequence
+                    );
+                    println!(
+                        "Latest data:      {} ({} bytes)",
+                        channel.data.version, channel.data.size
+                    );
+                    println!("Latest patcher:   {}", channel.latest_patcher);
+                    println!(
+                        "Hosted languages: {}",
+                        languages
+                            .languages
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            } else {
+                let desc = source_id.descriptor();
+                let Some(dir) = out_dir else {
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(desc)?);
+                    } else {
+                        println!("Source:    {} ({})", desc.id, desc.name);
+                        println!("Languages: {}", desc.languages.join(", "));
+                        println!("Repo:      {}", desc.repo_url);
+                        println!("License:   {}", desc.license);
+                        println!("Sync:      {}", desc.sync_method);
+                        println!("Pass --out-dir <DIR> to download and verify this source.");
+                    }
+                    return Ok(());
+                };
+
+                let langs: Vec<String> = match lang.as_deref() {
+                    Some("all") => desc.languages.iter().map(|s| (*s).to_string()).collect(),
+                    Some(l) => vec![l.to_string()],
+                    None => vec![desc.default_language.to_string()],
+                };
+
+                let mut reports = Vec::with_capacity(langs.len());
+                for target_lang in &langs {
+                    let outcome = sync_source(
+                        source_id,
+                        target_lang,
+                        &dir,
+                        Some(&channel_url),
+                        Some(&languages_url),
+                    )?;
+                    reports.push(outcome.report);
+                }
+
+                if cli.json {
+                    if reports.len() == 1 {
+                        println!("{}", serde_json::to_string_pretty(&reports[0])?);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&reports)?);
+                    }
+                } else {
+                    for rep in &reports {
+                        println!(
+                            "Synced {} [{}] @ {}",
+                            rep.source, rep.language, rep.upstream_ref
+                        );
+                        println!("  Saved pack:   {}", rep.output_path.display());
+                        println!("  SHA-256:      {}", rep.output_sha256);
+                        println!("  Entries:      {}", rep.entry_count);
+                        println!("  License:      {}", rep.license);
+                    }
+                }
+            }
+        }
+        Command::VerifyData { zip, channel } => {
+            let chan = match channel {
+                Some(p) => Some(load_channel_file(&p)?),
+                None => None,
+            };
+            let loaded = load_data_pack_file(&zip, chan.as_ref().map(|c| &c.data))?;
+            let summary = DataPackSummary::from_parts(
+                &loaded.catalog,
+                &loaded.mapping,
+                loaded.news.as_ref(),
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("Verified english-data.zip (SHA-256: {})", loaded.zip_sha256);
+                println!("Language:       {}", summary.language);
+                println!("Revision:       {}", summary.revision);
+                println!("Total entries:  {}", summary.total_entries);
+                for (tbl, cnt) in &summary.entries_by_table {
+                    println!("  - {:10}: {}", tbl, cnt);
+                }
+                println!("Graphics (BC3): {}", summary.graphics_count);
+                println!("UI layouts:     {}", summary.ui_layouts_count);
+                println!(
+                    "Optional mods:  {} ({})",
+                    summary.optional_mods_count,
+                    summary.optional_mod_features.join(", ")
+                );
+                println!("News articles:  {}", summary.news_articles_count);
+                println!("Binary profiles:{}", summary.profiles_count);
+                println!(
+                    "Pack capabilities: {}",
+                    if summary.pack_capabilities_declared {
+                        "declared and supported"
+                    } else {
+                        "unsupported"
+                    }
+                );
+            }
+        }
+        Command::VerifyNews { zip, limit } => {
+            let loaded = load_data_pack_file(&zip, None)?;
+            let news = loaded.news.ok_or_else(|| {
+                ap_core::error::PatchError::MissingContent(
+                    "news.catalog.json not present in zip".into(),
+                )
+            })?;
+            let report = verify_live_news(&news, limit);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Live JP news verification: {}/{} matched",
+                    report.matched, report.checked
+                );
+                for err in &report.failed {
+                    println!("  FAILED: {err}");
+                }
+            }
+        }
+        Command::Apply {
+            game_dir,
+            state_dir,
+            user_cache_dir,
+            zip,
+            lang_pack,
+            source,
+            lang,
+            packs_dir,
+            mods,
+            mob_distance,
+            async_shaders,
+            disable_taa,
+            full_text,
+            news,
+            no_ui_layouts,
+            no_graphics,
+        } => {
+            let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
+            let pack = load_data_pack_file(&zip, None)?;
+            let overlay = if let Some(p) = lang_pack {
+                if source.is_some() || lang.is_some() {
+                    return Err(ap_core::error::PatchError::Unsupported(
+                        "pass either --lang-pack or --source/--lang, not both".into(),
+                    ));
+                }
+                Some(load_overlay_file(&p)?)
+            } else if source.is_some() || lang.is_some() {
+                let src = match source.as_deref() {
+                    Some(s) => TranslationSourceId::from_str(s)?,
+                    None => TranslationSourceId::Lani27,
+                };
+                let target_lang = lang.as_deref().unwrap_or_else(|| src.default_language());
+                if src == TranslationSourceId::Lani27 && target_lang == "en" {
+                    None
+                } else {
+                    let dir = packs_dir.unwrap_or_else(|| {
+                        zip.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                    let path = dir.join(default_source_pack_filename(src, target_lang));
+                    if !path.is_file() {
+                        return Err(ap_core::error::PatchError::MissingContent(format!(
+                            "synced pack '{}' not found; run: ap-patch sync --source {} --lang {} --out-dir {}",
+                            path.display(),
+                            src,
+                            target_lang,
+                            dir.display()
+                        )));
+                    }
+                    Some(load_overlay_file(&path)?)
+                }
+            } else {
+                None
+            };
+            let opts = PatchOptions {
+                enable_ui_layouts: !no_ui_layouts,
+                enable_graphics: !no_graphics,
+                enable_full_text: full_text,
+                enable_news_cache: news,
+                async_shaders,
+                disable_taa,
+                mob_distance_increase: mob_distance,
+                optional_features: mods,
+            };
+            let mut engine = PatchEngine::new(&game_dir, &st);
+            if let Some(uc) = user_cache_dir {
+                engine = engine.with_user_cache_dir(uc);
+            }
+            let report = engine.apply_with_overlay(&pack, overlay.as_ref(), &opts)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Applied '{}' ({}) patch successfully!",
+                    report.language, report.source
+                );
+                println!(
+                    "  Gameplay rows:  {}/{} replaced ({} vstrings appended)",
+                    report.gameplay_replaced, report.gameplay_total, report.vstrings_appended
+                );
+                println!("  Static UI:      {} replaced", report.static_ui_replaced);
+                println!("  Startup CSV:    {} replaced", report.startup_replaced);
+                println!("  Packed CSV:    {} replaced", report.csv_replaced);
+                println!("  SDK text:      {} replaced", report.sdk_replaced);
+                println!(
+                    "  UI layouts:     {} fields patched",
+                    report.ui_layout_fields_patched
+                );
+                println!(
+                    "  Optional mods:  {} fields patched",
+                    report.optional_mod_fields_patched
+                );
+                println!("  Graphics:       {} replaced", report.graphics_replaced);
+                println!("  Full-text hook: {}", report.full_text_hooked);
+                println!("  Disable TAA:    {}", report.taa_disabled);
+                if let Some(d) = report.mob_distance_value {
+                    println!("  Mob distance:   set to {d}");
+                }
+                if report.news.attempted > 0 {
+                    println!(
+                        "  News cached:    {}/{} ({} failed)",
+                        report.news.cached,
+                        report.news.attempted,
+                        report.news.failed.len()
+                    );
+                }
+                println!("  Files committed:{}", report.files_committed);
+            }
+        }
+        Command::Restore {
+            game_dir,
+            state_dir,
+        } => {
+            let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
+            let engine = PatchEngine::new(&game_dir, &st);
+            let n = engine.restore()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "restored": n }))?
+                );
+            } else {
+                println!("Restored {n} original Japanese file(s) byte-for-byte.");
+            }
+        }
+        Command::Recover {
+            game_dir,
+            state_dir,
+        } => {
+            let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
+            let engine = PatchEngine::new(&game_dir, &st);
+            let n = engine.recover()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "recovered": n }))?
+                );
+            } else {
+                println!("Recovered {n} file(s) from interrupted transaction journal.");
+            }
+        }
+        Command::SelfTest => {
+            let tmp = tempfile::tempdir()?;
+            let report = run_synthetic_self_test(tmp.path())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Synthetic end-to-end self-test PASSED:");
+                println!(
+                    "  Gameplay: {}/{} | StaticUI: {} | Startup: {} | CSV: {} | SDK: {} | UI fields: {} | Mod fields: {} | Graphics: {} | FullText: {} | MobDist: {:?}",
+                    report.apply_report.gameplay_replaced,
+                    report.apply_report.gameplay_total,
+                    report.apply_report.static_ui_replaced,
+                    report.apply_report.startup_replaced,
+                    report.apply_report.csv_replaced,
+                    report.apply_report.sdk_replaced,
+                    report.apply_report.ui_layout_fields_patched,
+                    report.apply_report.optional_mod_fields_patched,
+                    report.apply_report.graphics_replaced,
+                    report.apply_report.full_text_hooked,
+                    report.apply_report.mob_distance_value,
+                );
+                println!(
+                    "  Async shaders toggle: {} | TAA disable+restore: {}",
+                    report.async_shaders_after_apply, report.taa_disabled_and_restored_verified
+                );
+                println!(
+                    "  Byte-exact restore:   {} ({} files)",
+                    report.byte_exact_restore_verified, report.files_restored
+                );
+                println!(
+                    "  Crash-recovery WAL:   {}",
+                    report.interrupted_recovery_verified
+                );
+            }
+        }
+        Command::Inspect { cmd } => {
+            run_inspect(cmd, cli.json)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ap-core",
+    "crates/ap-cli",
+    "crates/ap-gui",
+]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Monik3x/ap-patcher"
+description = "Clean-room open-source multi-language patcher and mod manager for Azur Promilia (JP PC)"
+
+[workspace.dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["block-padding"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.4"
+csv = "1.3"
+eframe = "0.31"
+flate2 = "1.0"
+hex = "0.4"
+iced-x86 = { version = "1.21", features = ["decoder", "code_asm"] }
+lz4_flex = "0.11"
+lzma-rust2 = { version = "0.13", default-features = false, features = ["std", "encoder"] }
+md-5 = "0.10"
+native-tls = "0.2"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.19"
+thiserror = "2.0"
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.dev.package."*"]
+opt-level = 2
