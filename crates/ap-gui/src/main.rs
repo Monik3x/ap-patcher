@@ -1,15 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod state;
+mod theme;
 mod ui;
 mod worker;
 
 use eframe::egui;
 use state::{AppState, CloseAction};
+use std::sync::Arc;
 
-#[derive(Default)]
 struct PatcherApp {
     state: AppState,
+}
+
+impl PatcherApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::configure(&cc.egui_ctx);
+        Self {
+            state: AppState::default(),
+        }
+    }
 }
 
 impl eframe::App for PatcherApp {
@@ -32,12 +42,15 @@ impl eframe::App for PatcherApp {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 600.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([880.0, 680.0])
+            .with_min_inner_size([700.0, 520.0])
+            .with_icon(Arc::new(theme::app_icon())),
         ..Default::default()
     };
     eframe::run_native(
-        "Azur Promilia Open-Source Patcher",
+        "Azur Promilia Patcher",
         opts,
-        Box::new(|_cc| Ok(Box::new(PatcherApp::default()))),
+        Box::new(|cc| Ok(Box::new(PatcherApp::new(cc)))),
     )
 }

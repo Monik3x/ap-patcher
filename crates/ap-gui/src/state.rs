@@ -1,19 +1,28 @@
-use ap_core::catalog::DataPackSummary;
+use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::LoadedDataPack;
 use ap_core::engine::PatchOptions;
 use ap_core::settings::{detect_game_dir, is_valid_game_dir};
 use ap_core::sources::{default_source_pack_path, TranslationSourceId};
+use ap_core::tx::{RECEIPT_FILENAME, TRANSACTION_FILENAME};
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Translation,
     Mods,
     Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStatus {
+    Invalid,
+    Stock,
+    Patched,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,12 +154,15 @@ pub struct AppState {
     pub tab: Tab,
     pub game_dir: String,
     pub valid_game_dir: bool,
+    pub install_status: InstallStatus,
     pub data_zip: String,
     pub selected_source: TranslationSourceId,
     pub selected_language: String,
     pub overlay_selection: OverlaySelection,
     pub lang_pack: String,
     pub overlay_summary: Option<String>,
+    pub show_advanced_paths: bool,
+    pub log_expanded: bool,
     pub enable_ui_layouts: bool,
     pub enable_graphics: bool,
     pub enable_full_text: bool,
@@ -203,21 +215,43 @@ impl Default for AppState {
     }
 }
 
+fn detect_install_status(game_dir: &str) -> (bool, InstallStatus) {
+    let trimmed = game_dir.trim();
+    if trimmed.is_empty() {
+        return (false, InstallStatus::Invalid);
+    }
+    let root = Path::new(trimmed);
+    if !is_valid_game_dir(root) {
+        return (false, InstallStatus::Invalid);
+    }
+    let state_dir = default_state_dir(root);
+    let status = if state_dir.join(TRANSACTION_FILENAME).is_file() {
+        InstallStatus::Interrupted
+    } else if state_dir.join(RECEIPT_FILENAME).is_file() {
+        InstallStatus::Patched
+    } else {
+        InstallStatus::Stock
+    };
+    (true, status)
+}
+
 impl AppState {
     pub fn new_headless(game_dir: String, data_zip: String) -> Self {
         let (tx, rx) = mpsc::channel();
-        let valid_game_dir =
-            !game_dir.trim().is_empty() && is_valid_game_dir(Path::new(game_dir.trim()));
+        let (valid_game_dir, install_status) = detect_install_status(&game_dir);
         Self {
             tab: Tab::Translation,
             game_dir,
             valid_game_dir,
+            install_status,
             data_zip,
             selected_source: TranslationSourceId::Lani27,
             selected_language: "en".into(),
             overlay_selection: OverlaySelection::BaseOnly,
             lang_pack: String::new(),
             overlay_summary: None,
+            show_advanced_paths: false,
+            log_expanded: true,
             enable_ui_layouts: true,
             enable_graphics: true,
             enable_full_text: false,
@@ -250,8 +284,32 @@ impl AppState {
     }
 
     pub fn refresh_valid_game_dir(&mut self) {
-        let trimmed = self.game_dir.trim();
-        self.valid_game_dir = !trimmed.is_empty() && is_valid_game_dir(Path::new(trimmed));
+        let (valid, status) = detect_install_status(&self.game_dir);
+        self.valid_game_dir = valid;
+        self.install_status = status;
+    }
+
+    pub fn base_zip_exists(&self) -> bool {
+        let trimmed = self.data_zip.trim();
+        !trimmed.is_empty() && Path::new(trimmed).is_file()
+    }
+
+    pub fn latest_log_line(&self) -> &str {
+        self.log_text
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Ready.")
+    }
+
+    /// Count optional mods and rendering tweaks enabled beyond the base defaults.
+    pub fn extra_mods_count(&self) -> usize {
+        self.selected_features.len()
+            + usize::from(self.enable_full_text)
+            + usize::from(self.enable_news_cache)
+            + usize::from(self.async_shaders)
+            + usize::from(self.disable_taa)
+            + usize::from(self.mob_distance_enabled)
     }
 
     pub fn invalidate_pack_cache(&mut self) {
@@ -483,6 +541,7 @@ impl AppState {
                 }
                 WorkerMsg::Done => {
                     self.busy = None;
+                    self.refresh_valid_game_dir();
                     if self.closing {
                         should_close = true;
                     }
@@ -793,5 +852,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_install_status_transitions_and_helpers() {
+        let dir = std::env::temp_dir().join(format!("ap-gui-status-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("AzurPromiliaJP_Data")).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub").unwrap();
+
+        let mut state = AppState::new_headless(String::new(), "english-data.zip".into());
+        assert_eq!(state.install_status, InstallStatus::Invalid);
+        assert_eq!(state.latest_log_line(), "Ready.");
+        assert_eq!(state.extra_mods_count(), 0);
+
+        state.game_dir = dir.to_string_lossy().into_owned();
+        state.refresh_valid_game_dir();
+        assert!(state.valid_game_dir);
+        assert_eq!(state.install_status, InstallStatus::Stock);
+
+        let state_dir = default_state_dir(&dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join(RECEIPT_FILENAME), b"{}").unwrap();
+        // Done message refreshes install status automatically.
+        send_msg(&state.sender(), &NoopRepaint, WorkerMsg::Done);
+        state.drain_messages();
+        assert_eq!(state.install_status, InstallStatus::Patched);
+
+        // Journal overrides receipt as Interrupted.
+        std::fs::write(state_dir.join(TRANSACTION_FILENAME), b"{}").unwrap();
+        state.refresh_valid_game_dir();
+        assert_eq!(state.install_status, InstallStatus::Interrupted);
+
+        state.log("First line");
+        state.log("Second line");
+        assert_eq!(state.latest_log_line(), "Second line");
+
+        state.selected_features.insert("hide_hud_uid".into());
+        state.disable_taa = true;
+        assert_eq!(state.extra_mods_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
