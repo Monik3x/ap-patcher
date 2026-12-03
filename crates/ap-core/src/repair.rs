@@ -292,6 +292,16 @@ pub fn repair_cache_with_prefs<S: PrefsStore>(
     opts: CacheRepairOptions,
     prefs: Option<&mut S>,
 ) -> Result<CacheRepairReport> {
+    repair_cache_with_reviewed_purge(game_root, state_dir, opts, prefs, None)
+}
+
+pub(crate) fn repair_cache_with_reviewed_purge<S: PrefsStore>(
+    game_root: &Path,
+    state_dir: &Path,
+    opts: CacheRepairOptions,
+    prefs: Option<&mut S>,
+    reviewed_purge: Option<&[String]>,
+) -> Result<CacheRepairReport> {
     let tx = TransactionManager::new(game_root, state_dir);
     let _lock = if opts.dry_run {
         None
@@ -554,6 +564,20 @@ pub fn repair_cache_with_prefs<S: PrefsStore>(
                     ),
                 });
             }
+        }
+    }
+
+    if let Some(reviewed) = reviewed_purge {
+        let current: HashSet<_> = planned
+            .iter()
+            .filter(|item| item.action == CacheRepairAction::Purge)
+            .map(|item| &item.relative_path)
+            .collect();
+        if current != reviewed.iter().collect() {
+            return Err(PatchError::Recovery(
+                "Cache purge targets changed. Run a new health check to review the current files."
+                    .into(),
+            ));
         }
     }
 
@@ -1334,6 +1358,11 @@ mod tests {
         .unwrap();
         assert_eq!(dry.healed.len(), 1);
         assert_eq!(dry.purged.len(), 1);
+        let engine = crate::engine::PatchEngine::new(&game, &state);
+        assert!(engine
+            .purge_reviewed_cache(&["different-cache-pack.r".into()])
+            .is_err());
+        assert!(!has_interrupted_cache_repair(&state));
         assert!(dry.receipt_cleanup.retired);
         assert_eq!(fs::read(&pack_a_path).unwrap(), pack_a_dirty_3330236);
         assert!(pack_b_cache_path.is_file());

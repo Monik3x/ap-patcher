@@ -885,6 +885,19 @@ impl PatchEngine {
         repair_cache_with_prefs(&self.game_root, &self.state_dir, opts, none_store)
     }
 
+    pub fn purge_reviewed_cache(&self, paths: &[String]) -> Result<CacheRepairReport> {
+        crate::repair::repair_cache_with_reviewed_purge::<MemoryPrefsStore>(
+            &self.game_root,
+            &self.state_dir,
+            CacheRepairOptions {
+                purge_unhealable: true,
+                ..Default::default()
+            },
+            None,
+            Some(paths),
+        )
+    }
+
     pub fn recover(&self) -> Result<usize> {
         if !self.tx().has_interrupted_transaction() && has_interrupted_cache_repair(&self.state_dir)
         {
