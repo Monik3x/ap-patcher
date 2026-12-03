@@ -5,8 +5,9 @@ use ap_core::channel::{
     download_data_pack, fetch_channel, fetch_languages, load_channel_file, load_data_pack_file,
     DEFAULT_CHANNEL_URL, DEFAULT_LANGUAGES_URL,
 };
-use ap_core::engine::{PatchEngine, PatchOptions};
+use ap_core::engine::{BuildDrift, PatchEngine, PatchOptions};
 use ap_core::news::verify_live_news;
+use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
 use ap_core::sources::{
     default_source_pack_filename, load_overlay_file, sync_source, TranslationSourceId,
@@ -119,12 +120,28 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
-    /// Recover from an interrupted patch transaction journal
+    /// Recover from an interrupted patch or cache-repair transaction journal
     Recover {
         #[arg(long)]
         game_dir: PathBuf,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+    },
+    /// Heal contaminated .res/ cache packs offline from verified backups and optionally purge broken cache overrides
+    RepairCache {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Delete proven corrupt .r files under .res/<pkg>/BundleFiles/ that cannot be healed from backups (never touches StreamingAssets/)
+        #[arg(long)]
+        purge_unhealable: bool,
+        /// After a confirmed game update, restore still-patched files/TAA and retire the stale receipt
+        #[arg(long)]
+        retire_stale_receipt: bool,
+        /// Show the planned repair actions without modifying any files
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Run a complete synthetic end-to-end round-trip verification (no official client required)
     SelfTest,
@@ -151,7 +168,39 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 println!("Valid layout:    {}", status.valid_game_layout);
                 println!("Async shaders:   {}", status.async_shaders);
                 println!("Interrupted tx:  {}", status.interrupted_transaction);
+                if status.repair_journal_present {
+                    println!("Repair journal:  true (run 'ap-patch recover')");
+                }
                 println!("Packages:        {:?}", status.packages);
+                match &status.build_drift {
+                    BuildDrift::Stock => {}
+                    BuildDrift::Aligned => println!("Build drift:     aligned"),
+                    BuildDrift::GameUpdated {
+                        assembly_changed,
+                        changed_packages,
+                    } => {
+                        let mut parts = Vec::new();
+                        if *assembly_changed {
+                            parts.push("GameAssembly.dll changed".to_string());
+                        }
+                        for p in changed_packages {
+                            parts.push(format!(
+                                "{} {} -> {}",
+                                p.package, p.receipt_version, p.current_version
+                            ));
+                        }
+                        println!("Build drift:     GAME UPDATED ({})", parts.join(", "));
+                    }
+                    BuildDrift::Unknown { reason } => {
+                        println!("Build drift:     unknown ({reason})");
+                    }
+                }
+                if !status.manifest_errors.is_empty() {
+                    println!("Manifest errors: {:?}", status.manifest_errors);
+                }
+                if !status.temp_part_files.is_empty() {
+                    println!("TempFiles parts: {:?}", status.temp_part_files);
+                }
                 if let Some(r) = &status.installed_receipt {
                     let src = r.source.as_deref().unwrap_or("lani27");
                     println!(
@@ -470,6 +519,12 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                     "  UI layouts:     {} fields patched",
                     report.ui_layout_fields_patched
                 );
+                if report.ui_layout_objects_skipped > 0 || report.ui_layout_assets_missing > 0 {
+                    println!(
+                        "  UI drift skips: {} stale object(s), {} missing asset(s)",
+                        report.ui_layout_objects_skipped, report.ui_layout_assets_missing
+                    );
+                }
                 println!(
                     "  Optional mods:  {} fields patched",
                     report.optional_mod_fields_patched
@@ -521,6 +576,63 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 );
             } else {
                 println!("Recovered {n} file(s) from interrupted transaction journal.");
+            }
+        }
+        Command::RepairCache {
+            game_dir,
+            state_dir,
+            purge_unhealable,
+            retire_stale_receipt,
+            dry_run,
+        } => {
+            let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
+            let engine = PatchEngine::new(&game_dir, &st);
+            let report = engine.repair_cache(CacheRepairOptions {
+                purge_unhealable,
+                retire_stale_receipt,
+                dry_run,
+            })?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let prefix = if report.dry_run { "[DRY-RUN] " } else { "" };
+                println!(
+                    "{prefix}Cache repair summary: {} healed, {} purged, {} skipped, {} pending TempFiles",
+                    report.healed.len(),
+                    report.purged.len(),
+                    report.skipped.len(),
+                    report.pending_temp_downloads.len()
+                );
+                for h in &report.healed {
+                    println!(
+                        "  HEALED  {} ({} dirty slice(s), crc32=0x{:08x})",
+                        h.relative_path, h.dirty_bundles_healed, h.expected_crc32
+                    );
+                }
+                for p in &report.purged {
+                    println!("  PURGED  {}", p.relative_path);
+                }
+                for s in &report.skipped {
+                    println!("  SKIPPED {}: {}", s.relative_path, s.reason);
+                }
+                for t in &report.pending_temp_downloads {
+                    println!("  TEMP    {t} (launch game once so YooAsset commits it)");
+                }
+                if report.receipt_cleanup.attempted {
+                    println!(
+                        "  RECEIPT retired={} restored={} already_stock={} missing_cache={} superseded={} unresolved={} taa_restored={}",
+                        report.receipt_cleanup.retired,
+                        report.receipt_cleanup.files_restored,
+                        report.receipt_cleanup.files_already_stock,
+                        report.receipt_cleanup.missing_cache_skipped,
+                        report.receipt_cleanup.superseded_by_update.len(),
+                        report.receipt_cleanup.unresolved.len(),
+                        report.receipt_cleanup.taa_restored
+                    );
+                    for u in &report.receipt_cleanup.unresolved {
+                        println!("    UNRESOLVED: {u}");
+                    }
+                }
             }
         }
         Command::SelfTest => {

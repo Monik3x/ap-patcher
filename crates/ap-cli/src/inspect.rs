@@ -1,15 +1,16 @@
-use ap_core::catalog::CatalogIndex;
+use ap_core::catalog::{default_state_dir, CatalogIndex};
 use ap_core::channel::load_data_pack_file;
 use ap_core::codec::{mmap_decrypt, GameKeys};
-use ap_core::engine::PatchEngine;
+use ap_core::engine::{BuildDrift, PatchEngine};
 use ap_core::error::{PatchError, Result};
 use ap_core::hash::sha256_hex;
+use ap_core::health::{diff_manifest_sizes, HealthCheckOptions, OverallHealth};
 use ap_core::mmap_table::{parse_lrgb_table_header, parse_table_directory};
 use ap_core::serialized::{map_typetree_fields, FieldLookup, SerializedFile};
 use ap_core::unityfs::UnityFsBundle;
 use ap_core::vstring::VStringPool;
 use ap_core::yooasset::{
-    list_package_manifests, load_package_manifest, locate_archive_file, ManifestOnDisk,
+    list_package_manifests, load_package_manifest, locate_archive_file_named, ManifestOnDisk,
     PIPELINE_SCRIPTABLE,
 };
 use clap::Subcommand;
@@ -75,6 +76,19 @@ pub enum InspectCommand {
         #[arg(long)]
         fail_on_diff: bool,
     },
+    /// Run a read-only installation health check (launcher manifest.json, YooAsset packages, TempFiles, receipt & backups)
+    Health {
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Also CRC-verify untouched StreamingAssets archives (slower on full 40GB installs)
+        #[arg(long)]
+        verify_shipped: bool,
+        /// Exit non-zero if any health issue or drift is detected
+        #[arg(long)]
+        fail_on_issues: bool,
+    },
     /// Resolve the minimal set of game-relative files needed to stage an isolated verification fixture
     Targets {
         #[arg(long)]
@@ -136,6 +150,18 @@ pub fn run_inspect(cmd: InspectCommand, json: bool) -> Result<()> {
             fail_on_diff,
             json,
         ),
+        InspectCommand::Health {
+            game_dir,
+            state_dir,
+            verify_shipped,
+            fail_on_issues,
+        } => run_inspect_health(
+            &game_dir,
+            state_dir.as_deref(),
+            verify_shipped,
+            fail_on_issues,
+            json,
+        ),
         InspectCommand::Targets {
             game_dir,
             zip,
@@ -165,9 +191,13 @@ fn load_keys_and_vpool(
             ))
         })?;
     let pool_bundle = &raw_base.manifest.bundles[pool_entry.bundle_id as usize];
-    let pool_path = locate_archive_file(
+    let pool_fname = raw_base
+        .manifest
+        .expected_archive_filename_for_bundle(pool_entry.bundle_id as usize);
+    let pool_path = locate_archive_file_named(
         &data_dir,
         "raw_base_package",
+        pool_fname.as_deref(),
         pool_bundle.file_size,
         pool_bundle.crc32,
     )?;
@@ -231,7 +261,13 @@ fn run_inspect_bundle(
             && !manifest.manifest.pack_files.is_empty()
         {
             let pf = &manifest.manifest.pack_files[brec.pack_file_index as usize];
-            let pack_path = locate_archive_file(&data_dir, package, pf.size, pf.crc32)?;
+            let pack_path = locate_archive_file_named(
+                &data_dir,
+                package,
+                pf.filename().as_deref(),
+                pf.size,
+                pf.crc32,
+            )?;
             let full = fs::read(&pack_path)?;
             let off = brec.pack_offset as usize;
             let sz = brec.file_size as usize;
@@ -242,7 +278,16 @@ fn run_inspect_bundle(
             }
             full[off..off + sz].to_vec()
         } else {
-            let path = locate_archive_file(&data_dir, package, brec.file_size, brec.crc32)?;
+            let fname = manifest
+                .manifest
+                .expected_archive_filename_for_bundle(entry.bundle_id as usize);
+            let path = locate_archive_file_named(
+                &data_dir,
+                package,
+                fname.as_deref(),
+                brec.file_size,
+                brec.crc32,
+            )?;
             fs::read(&path)?
         };
         let bundle = UnityFsBundle::parse(&slice, Some(&keys.bundle_aes128_key))?;
@@ -436,7 +481,16 @@ fn run_inspect_lrgb(
                 PatchError::MissingContent("table_data.bytes not found in manifest".into())
             })?;
         let brec = &manifest.manifest.bundles[entry.bundle_id as usize];
-        let path = locate_archive_file(&data_dir, pkg_name, brec.file_size, brec.crc32)?;
+        let fname = manifest
+            .manifest
+            .expected_archive_filename_for_bundle(entry.bundle_id as usize);
+        let path = locate_archive_file_named(
+            &data_dir,
+            pkg_name,
+            fname.as_deref(),
+            brec.file_size,
+            brec.crc32,
+        )?;
         let enc = fs::read(&path)?;
         let (plain, _) = mmap_decrypt(&enc, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
         plain
@@ -539,93 +593,6 @@ fn run_inspect_lrgb(
     Ok(())
 }
 
-#[derive(Debug)]
-struct ManifestSizeMismatch {
-    path: String,
-    expected_size: u64,
-    actual_size: u64,
-}
-
-#[derive(Debug)]
-struct ManifestDiffReport {
-    manifest_path: PathBuf,
-    total_entries: usize,
-    checked: usize,
-    matched: usize,
-    mismatched: Vec<ManifestSizeMismatch>,
-    missing: Vec<String>,
-}
-
-fn diff_manifest_sizes(
-    game_dir: &Path,
-    manifest_path: &Path,
-    only_present: bool,
-) -> Result<ManifestDiffReport> {
-    let raw = fs::read_to_string(manifest_path)?;
-    let val: serde_json::Value = serde_json::from_str(&raw)?;
-    let files = val
-        .get("files")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| PatchError::Format("manifest.json missing 'files' array".into()))?;
-
-    let mut checked = 0usize;
-    let mut matched = 0usize;
-    let mut mismatched = Vec::new();
-    let mut missing = Vec::new();
-
-    for entry in files {
-        let raw_path = entry
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| PatchError::Format("manifest entry missing 'path'".into()))?;
-        let rel = raw_path.trim_start_matches(['/', '\\']);
-        let expected_size = match entry.get("size") {
-            Some(serde_json::Value::Number(n)) => n
-                .as_u64()
-                .ok_or_else(|| PatchError::Format(format!("invalid numeric size for '{rel}'")))?,
-            Some(serde_json::Value::String(s)) => s.parse::<u64>().map_err(|e| {
-                PatchError::Format(format!("invalid string size '{s}' for '{rel}': {e}"))
-            })?,
-            _ => {
-                return Err(PatchError::Format(format!(
-                    "manifest entry '{rel}' missing 'size'"
-                )))
-            }
-        };
-
-        let full = game_dir.join(rel);
-        match fs::metadata(&full) {
-            Ok(meta) if meta.is_file() => {
-                checked += 1;
-                let actual_size = meta.len();
-                if actual_size == expected_size {
-                    matched += 1;
-                } else {
-                    mismatched.push(ManifestSizeMismatch {
-                        path: rel.replace('\\', "/"),
-                        expected_size,
-                        actual_size,
-                    });
-                }
-            }
-            _ => {
-                if !only_present {
-                    missing.push(rel.replace('\\', "/"));
-                }
-            }
-        }
-    }
-
-    Ok(ManifestDiffReport {
-        manifest_path: manifest_path.to_path_buf(),
-        total_entries: files.len(),
-        checked,
-        matched,
-        mismatched,
-        missing,
-    })
-}
-
 fn run_manifest_diff(
     game_dir: &Path,
     manifest: Option<&Path>,
@@ -639,7 +606,7 @@ fn run_manifest_diff(
     let report = diff_manifest_sizes(game_dir, &manifest_path, only_present)?;
 
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "manifest": report.manifest_path,
             "total_entries": report.total_entries,
             "checked": report.checked,
@@ -652,16 +619,20 @@ fn run_manifest_diff(
             })).collect::<Vec<_>>(),
             "missing": report.missing,
         });
+        if !report.unreadable.is_empty() {
+            payload["unreadable"] = serde_json::json!(report.unreadable);
+        }
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "Manifest: {} ({} entries, {} checked, {} matched, {} mismatched, {} missing)",
+            "Manifest: {} ({} entries, {} checked, {} matched, {} mismatched, {} missing, {} unreadable)",
             report.manifest_path.display(),
             report.total_entries,
             report.checked,
             report.matched,
             report.mismatched.len(),
-            report.missing.len()
+            report.missing.len(),
+            report.unreadable.len()
         );
         for m in &report.mismatched {
             println!(
@@ -675,13 +646,155 @@ fn run_manifest_diff(
         for path in &report.missing {
             println!("  MISSING  {path}");
         }
+        for u in &report.unreadable {
+            println!("  UNREAD   {}: {}", u.path, u.error);
+        }
     }
 
-    if fail_on_diff && (!report.mismatched.is_empty() || !report.missing.is_empty()) {
+    if fail_on_diff
+        && (!report.mismatched.is_empty()
+            || !report.missing.is_empty()
+            || !report.unreadable.is_empty())
+    {
         return Err(PatchError::Format(format!(
-            "manifest size diff failed: {} mismatched, {} missing",
+            "manifest size diff failed: {} mismatched, {} missing, {} unreadable",
             report.mismatched.len(),
-            report.missing.len()
+            report.missing.len(),
+            report.unreadable.len()
+        )));
+    }
+    Ok(())
+}
+
+fn run_inspect_health(
+    game_dir: &Path,
+    state_dir: Option<&Path>,
+    verify_shipped: bool,
+    fail_on_issues: bool,
+    json: bool,
+) -> Result<()> {
+    let st = state_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_state_dir(game_dir));
+    let engine = PatchEngine::new(game_dir, &st);
+    let report = engine.inspect_health(HealthCheckOptions {
+        verify_shipped_crc: verify_shipped,
+    })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Game root:       {}", report.game_root.display());
+        println!("Overall health:  {:?}", report.overall);
+        println!("Valid layout:    {}", report.valid_game_layout);
+        if let Some(sha) = &report.assembly_sha256 {
+            println!("GameAssembly:    {}...", &sha[..16.min(sha.len())]);
+        }
+        println!("Interrupted tx:  {}", report.interrupted_transaction);
+        println!("Repair journal:  {}", report.repair_journal_present);
+        match &report.build_drift {
+            BuildDrift::Stock => println!("Build drift:     stock (unpatched)"),
+            BuildDrift::Aligned => println!("Build drift:     aligned with receipt"),
+            BuildDrift::GameUpdated {
+                assembly_changed,
+                changed_packages,
+            } => {
+                let mut parts = Vec::new();
+                if *assembly_changed {
+                    parts.push("GameAssembly.dll changed".to_string());
+                }
+                for p in changed_packages {
+                    parts.push(format!(
+                        "{} {} -> {}",
+                        p.package, p.receipt_version, p.current_version
+                    ));
+                }
+                println!("Build drift:     GAME UPDATED ({})", parts.join(", "));
+            }
+            BuildDrift::Unknown { reason } => {
+                println!("Build drift:     unknown ({reason})");
+            }
+        }
+
+        if let Some(md) = &report.manifest_diff {
+            println!(
+                "manifest.json:   {}/{} matched ({} mismatched, {} missing, {} unreadable)",
+                md.matched,
+                md.total_entries,
+                md.mismatched.len(),
+                md.missing.len(),
+                md.unreadable.len()
+            );
+        } else if let Some(err) = &report.manifest_diff_error {
+            println!("manifest.json:   ERROR ({err})");
+        }
+
+        if let Some(rec) = &report.receipt {
+            println!(
+                "Receipt:         {} [{}] rev={} ({} files: {} patched, {} original, {} missing-cache, {} missing-shipped, {} external, {} backup-err)",
+                rec.source,
+                rec.language,
+                rec.data_revision,
+                rec.total_files,
+                rec.matched_patched,
+                rec.matched_original,
+                rec.missing_cache_files,
+                rec.missing_shipped_files,
+                rec.modified_externally,
+                rec.backup_errors
+            );
+        }
+
+        for pkg in &report.packages {
+            println!(
+                "Package {:24} v={} archives={} (ok={} patched={} cache_checked={} issues={} temp_parts={})",
+                pkg.package,
+                pkg.active_version.as_deref().unwrap_or("none"),
+                pkg.total_archives,
+                pkg.ok_archives,
+                pkg.patched_healthy_archives,
+                pkg.cache_overrides_checked,
+                pkg.issues.len(),
+                pkg.temp_part_files.len()
+            );
+            for err in &pkg.manifest_errors {
+                println!("  MANIFEST ERR: {err}");
+            }
+            for issue in &pkg.issues {
+                let target = issue
+                    .relative_path
+                    .as_deref()
+                    .or(issue.expected_filename.as_deref())
+                    .unwrap_or("<unknown>");
+                let heal_tag = if issue.healable_from_backups {
+                    format!(" [HEALABLE: {} dirty slice(s)]", issue.dirty_bundle_count)
+                } else if issue.dirty_bundle_count > 0 {
+                    format!(
+                        " [UNHEALABLE: {}/{} slices missing donors]",
+                        issue.missing_donor_count, issue.dirty_bundle_count
+                    )
+                } else {
+                    String::new()
+                };
+                println!("  {:?}: {target}{heal_tag}", issue.kind);
+                if let Some(detail) = &issue.detail {
+                    println!("    {detail}");
+                }
+            }
+        }
+    }
+
+    if fail_on_issues
+        && !matches!(
+            report.overall,
+            OverallHealth::HealthyStock | OverallHealth::HealthyPatched
+        )
+    {
+        return Err(PatchError::Recovery(format!(
+            "installation health check reported {:?} ({} archive issue(s), {} healable)",
+            report.overall,
+            report.total_archive_issues(),
+            report.total_healable_archives()
         )));
     }
     Ok(())
@@ -761,9 +874,13 @@ fn run_inspect_targets(
             ))
         })?;
     let pool_bundle = &raw_base.manifest.bundles[pool_entry.bundle_id as usize];
-    let pool_path = locate_archive_file(
+    let pool_fname = raw_base
+        .manifest
+        .expected_archive_filename_for_bundle(pool_entry.bundle_id as usize);
+    let pool_path = locate_archive_file_named(
         &data_dir,
         "raw_base_package",
+        pool_fname.as_deref(),
         pool_bundle.file_size,
         pool_bundle.crc32,
     )?;
@@ -778,14 +895,18 @@ fn run_inspect_targets(
             pack.mapping.table_asset
         ))
     })?;
-    let (table_pkg, table_bundle) = match manifests.get("raw_streaming_package").and_then(|m| {
-        m.manifest
-            .find_asset_by_vstring_id(table_vid)
-            .map(|e| (m, e))
-    }) {
+    let (table_pkg, table_bundle, table_fname) = match manifests
+        .get("raw_streaming_package")
+        .and_then(|m| {
+            m.manifest
+                .find_asset_by_vstring_id(table_vid)
+                .map(|e| (m, e))
+        }) {
         Some((m, e)) => (
             "raw_streaming_package",
             &m.manifest.bundles[e.bundle_id as usize],
+            m.manifest
+                .expected_archive_filename_for_bundle(e.bundle_id as usize),
         ),
         None => {
             let e = raw_base
@@ -797,12 +918,16 @@ fn run_inspect_targets(
             (
                 "raw_base_package",
                 &raw_base.manifest.bundles[e.bundle_id as usize],
+                raw_base
+                    .manifest
+                    .expected_archive_filename_for_bundle(e.bundle_id as usize),
             )
         }
     };
-    let table_path = locate_archive_file(
+    let table_path = locate_archive_file_named(
         &data_dir,
         table_pkg,
+        table_fname.as_deref(),
         table_bundle.file_size,
         table_bundle.crc32,
     )?;
@@ -819,13 +944,17 @@ fn run_inspect_targets(
             return Ok(());
         };
         let brec = &m.manifest.bundles[entry.bundle_id as usize];
-        let path =
-            if m.manifest.pipeline == PIPELINE_SCRIPTABLE && !m.manifest.pack_files.is_empty() {
-                let pf = &m.manifest.pack_files[brec.pack_file_index as usize];
-                locate_archive_file(&data_dir, pkg, pf.size, pf.crc32)?
-            } else {
-                locate_archive_file(&data_dir, pkg, brec.file_size, brec.crc32)?
-            };
+        let path = if m.manifest.pipeline == PIPELINE_SCRIPTABLE
+            && !m.manifest.pack_files.is_empty()
+        {
+            let pf = &m.manifest.pack_files[brec.pack_file_index as usize];
+            locate_archive_file_named(&data_dir, pkg, pf.filename().as_deref(), pf.size, pf.crc32)?
+        } else {
+            let fname = m
+                .manifest
+                .expected_archive_filename_for_bundle(entry.bundle_id as usize);
+            locate_archive_file_named(&data_dir, pkg, fname.as_deref(), brec.file_size, brec.crc32)?
+        };
         files.insert(rel_posix(game_dir, &path)?);
         Ok(())
     };
