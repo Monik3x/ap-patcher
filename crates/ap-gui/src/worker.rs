@@ -11,7 +11,9 @@ use ap_core::health::ArchiveIssueKind;
 use ap_core::news::verify_live_news;
 use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
-use ap_core::sources::{load_overlay_file, sync_source_with_progress, TranslationSourceId};
+use ap_core::sources::{
+    load_overlay_file, sync_source_with_progress, TranslationSourceId, UpstreamRevision,
+};
 use eframe::egui;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -232,16 +234,24 @@ pub fn start_sync_selected_source(state: &mut AppState, ctx: &egui::Context) {
         let _done = DoneGuard::new(tx.clone(), ctx.clone());
         let tx_prog = tx.clone();
         let ctx_prog = ctx.clone();
-        match sync_source_with_progress(source, &language, &out_dir, None, None, |frac, detail| {
-            send_msg(
-                &tx_prog,
-                &ctx_prog,
-                WorkerMsg::Progress {
-                    fraction: Some(frac),
-                    detail: detail.to_string(),
-                },
-            );
-        }) {
+        match sync_source_with_progress(
+            source,
+            &language,
+            &out_dir,
+            None,
+            None,
+            UpstreamRevision::Pinned,
+            |frac, detail| {
+                send_msg(
+                    &tx_prog,
+                    &ctx_prog,
+                    WorkerMsg::Progress {
+                        fraction: Some(frac),
+                        detail: detail.to_string(),
+                    },
+                );
+            },
+        ) {
             Ok(outcome) => {
                 let summary = outcome
                     .overlay

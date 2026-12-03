@@ -11,7 +11,7 @@ use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
 use ap_core::sources::{
     default_source_pack_filename, load_overlay_file, sync_source, TranslationSourceId,
-    KNOWN_TRANSLATION_SOURCES,
+    UpstreamRevision, KNOWN_TRANSLATION_SOURCES,
 };
 use clap::{Parser, Subcommand};
 use inspect::{run_inspect, InspectCommand};
@@ -59,6 +59,10 @@ enum Command {
         languages_url: String,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Sync the upstream main branch instead of the commit pinned in this release.
+        /// The result has not been checked against a game client.
+        #[arg(long)]
+        unpinned: bool,
     },
     /// Parse and cryptographically verify an english-data.zip (catalog, mapping, graphics, news)
     VerifyData {
@@ -233,6 +237,9 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                     println!("    Repo:      {}", desc.repo_url);
                     println!("    License:   {}", desc.license);
                     println!("    Sync:      {}", desc.sync_method);
+                    if let Some(sha) = desc.pinned_commit {
+                        println!("    Pinned:    {sha}");
+                    }
                     println!("    Summary:   {}", desc.summary);
                     println!("    Note:      {}", desc.caveat);
                 }
@@ -244,8 +251,19 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
             channel_url,
             languages_url,
             out_dir,
+            unpinned,
         } => {
             let source_id = TranslationSourceId::from_str(&source)?;
+            if unpinned && source_id == TranslationSourceId::Lani27 {
+                return Err(ap_core::error::PatchError::Unsupported(
+                    "--unpinned applies to git-hosted sources; lani27 packs are verified against channel.json and languages.json".into(),
+                ));
+            }
+            let revision = if unpinned {
+                UpstreamRevision::Latest
+            } else {
+                UpstreamRevision::Pinned
+            };
             let is_default_lani_sync = source_id == TranslationSourceId::Lani27 && lang.is_none();
 
             if is_default_lani_sync {
@@ -325,6 +343,9 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                         println!("Repo:      {}", desc.repo_url);
                         println!("License:   {}", desc.license);
                         println!("Sync:      {}", desc.sync_method);
+                        if let Some(sha) = desc.pinned_commit {
+                            println!("Pinned:    {sha}");
+                        }
                         println!("Pass --out-dir <DIR> to download and verify this source.");
                     }
                     return Ok(());
@@ -344,6 +365,7 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                         &dir,
                         Some(&channel_url),
                         Some(&languages_url),
+                        revision,
                     )?;
                     reports.push(outcome.report);
                 }
@@ -356,8 +378,13 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                     }
                 } else {
                     for rep in &reports {
+                        let pin_note = match rep.revision {
+                            Some(UpstreamRevision::Latest) => " (unpinned)",
+                            Some(UpstreamRevision::Pinned) => " (pinned)",
+                            None => "",
+                        };
                         println!(
-                            "Synced {} [{}] @ {}",
+                            "Synced {} [{}] @ {}{pin_note}",
                             rep.source, rep.language, rep.upstream_ref
                         );
                         println!("  Saved pack:   {}", rep.output_path.display());

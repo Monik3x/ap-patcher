@@ -13,7 +13,10 @@ pub use parsers::{
     parse_kibotl_zip, parse_kowa_lski_layers, parse_ph1_st_files, parse_ruza_lang_files,
     KowaRawLayers,
 };
-pub use sync::{sync_source, sync_source_with_progress, SyncedSourceOutcome, SyncedSourceReport};
+pub use sync::{
+    sync_source, sync_source_with_progress, SyncedSourceOutcome, SyncedSourceReport,
+    UpstreamRevision,
+};
 
 #[cfg(test)]
 mod tests {
@@ -253,6 +256,20 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert!(parse_git_info_refs_branch_sha(sample, "dev").is_none());
+    }
+
+    #[test]
+    fn test_every_git_source_pins_a_full_commit() {
+        for desc in KNOWN_TRANSLATION_SOURCES {
+            match (desc.id, desc.pinned_commit) {
+                (TranslationSourceId::Lani27, pin) => assert_eq!(pin, None),
+                (id, Some(sha)) => assert!(
+                    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{id} pin {sha:?} is not a lowercase 40-hex commit"
+                ),
+                (id, None) => panic!("{id} syncs from git but has no pinned commit"),
+            }
+        }
     }
 
     #[test]

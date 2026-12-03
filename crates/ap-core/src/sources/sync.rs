@@ -21,11 +21,25 @@ const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
 const KOWA_LSKI_PROJECT_ID: &str = "89439849";
 
+/// Which upstream commit a community source sync downloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamRevision {
+    /// The descriptor's `pinned_commit`, shipped with this patcher release.
+    #[default]
+    Pinned,
+    /// Whatever the upstream `main` branch points to right now.
+    Latest,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncedSourceReport {
     pub source: TranslationSourceId,
     pub language: String,
     pub upstream_ref: String,
+    /// `None` for Lani27, which is verified against its own channel digests instead of a pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<UpstreamRevision>,
     pub output_path: PathBuf,
     pub output_sha256: String,
     pub entry_count: usize,
@@ -94,6 +108,31 @@ fn resolve_github_branch_sha(
     Ok(commit.sha)
 }
 
+fn resolve_commit(
+    source: TranslationSourceId,
+    revision: UpstreamRevision,
+    resolve_head: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    match revision {
+        UpstreamRevision::Pinned => source
+            .descriptor()
+            .pinned_commit
+            .map(str::to_string)
+            .ok_or_else(|| {
+                PatchError::Unsupported(format!("source '{source}' has no pinned commit"))
+            }),
+        UpstreamRevision::Latest => resolve_head(),
+    }
+}
+
+fn describe_commit(revision: UpstreamRevision, sha: &str) -> String {
+    let short = &sha[..10.min(sha.len())];
+    match revision {
+        UpstreamRevision::Pinned => format!("pinned commit {short}"),
+        UpstreamRevision::Latest => format!("latest main commit {short} (unpinned)"),
+    }
+}
+
 fn resolve_gitlab_branch_sha(
     agent: &ureq::Agent,
     project_id: &str,
@@ -118,6 +157,7 @@ pub fn sync_source(
     out_dir: &Path,
     channel_url: Option<&str>,
     languages_url: Option<&str>,
+    revision: UpstreamRevision,
 ) -> Result<SyncedSourceOutcome> {
     sync_source_with_progress(
         source,
@@ -125,6 +165,7 @@ pub fn sync_source(
         out_dir,
         channel_url,
         languages_url,
+        revision,
         |_, _| {},
     )
 }
@@ -135,6 +176,7 @@ pub fn sync_source_with_progress<F>(
     out_dir: &Path,
     channel_url: Option<&str>,
     languages_url: Option<&str>,
+    revision: UpstreamRevision,
     mut on_progress: F,
 ) -> Result<SyncedSourceOutcome>
 where
@@ -175,6 +217,7 @@ where
                     source,
                     language: "en".into(),
                     upstream_ref: channel.data.version,
+                    revision: None,
                     output_path: dest,
                     output_sha256: loaded.zip_sha256.clone(),
                     entry_count: summary.total_entries,
@@ -216,6 +259,7 @@ where
                     source,
                     language: language.into(),
                     upstream_ref: format!("{} (rev {})", spec.version, spec.revision),
+                    revision: None,
                     output_path: dest,
                     output_sha256: spec.sha256.clone(),
                     entry_count,
@@ -233,28 +277,38 @@ where
         }
         TranslationSourceId::KiboTl => {
             let agent = build_http_agent()?;
-            on_progress(0.10, "Resolving KiboTL/text main commit SHA...");
-            let sha = resolve_github_branch_sha(&agent, "KiboTL", "text", "main")?;
+            on_progress(0.10, "Resolving KiboTL/text commit...");
+            let sha = resolve_commit(source, revision, || {
+                resolve_github_branch_sha(&agent, "KiboTL", "text", "main")
+            })?;
             let zip_url = format!("https://codeload.github.com/KiboTL/text/zip/{sha}");
             on_progress(
                 0.25,
                 &format!(
                     "Downloading KiboTL snapshot ({})...",
-                    &sha[..10.min(sha.len())]
+                    describe_commit(revision, &sha)
                 ),
             );
             let zip_bytes = http_get_with_agent(&agent, &zip_url, MAX_ZIP_BYTES)?;
             on_progress(0.75, &format!("Compiling KiboTL [{language}] pack..."));
             let pack = parse_kibotl_zip(&zip_bytes, language, &sha)?;
-            finalize_external_sync(source, language, out_dir, pack, &mut on_progress)
+            finalize_external_sync(source, language, out_dir, pack, revision, &mut on_progress)
         }
         TranslationSourceId::Ph1St => {
             let agent = build_http_agent()?;
-            on_progress(0.10, "Resolving ph1-st/ap-mod-launcher main commit SHA...");
-            let sha = resolve_github_branch_sha(&agent, "ph1-st", "ap-mod-launcher", "main")?;
+            on_progress(0.10, "Resolving ph1-st/ap-mod-launcher commit...");
+            let sha = resolve_commit(source, revision, || {
+                resolve_github_branch_sha(&agent, "ph1-st", "ap-mod-launcher", "main")
+            })?;
             let raw_base =
                 format!("https://raw.githubusercontent.com/ph1-st/ap-mod-launcher/{sha}/english");
-            on_progress(0.25, "Downloading ph1-st strings.translatable.jsonl...");
+            on_progress(
+                0.25,
+                &format!(
+                    "Downloading ph1-st strings.translatable.jsonl ({})...",
+                    describe_commit(revision, &sha)
+                ),
+            );
             let translatable = http_get_with_agent(
                 &agent,
                 &format!("{raw_base}/strings.translatable.jsonl"),
@@ -275,15 +329,23 @@ where
             )?;
             on_progress(0.80, "Compiling ph1-st [en] pack...");
             let pack = parse_ph1_st_files(&translatable, &extra, &ui_text, &startup, &sha)?;
-            finalize_external_sync(source, language, out_dir, pack, &mut on_progress)
+            finalize_external_sync(source, language, out_dir, pack, revision, &mut on_progress)
         }
         TranslationSourceId::KowaLski => {
             let agent = build_http_agent()?;
-            on_progress(0.10, "Resolving kowa-lski/azur-en-patch GitLab main SHA...");
-            let sha = resolve_gitlab_branch_sha(&agent, KOWA_LSKI_PROJECT_ID, "main")?;
+            on_progress(0.10, "Resolving kowa-lski/azur-en-patch commit...");
+            let sha = resolve_commit(source, revision, || {
+                resolve_gitlab_branch_sha(&agent, KOWA_LSKI_PROJECT_ID, "main")
+            })?;
             let raw_base =
                 format!("https://gitlab.com/kowa-lski/azur-en-patch/-/raw/{sha}/translations");
-            on_progress(0.25, "Downloading kowa-lski jp-en-db base JSONL...");
+            on_progress(
+                0.25,
+                &format!(
+                    "Downloading kowa-lski jp-en-db base JSONL ({})...",
+                    describe_commit(revision, &sha)
+                ),
+            );
             let jp_en_db_jsonl = http_get_with_agent(
                 &agent,
                 &format!("{raw_base}/jp/out/jp-en-db/jp-en.jsonl"),
@@ -314,17 +376,25 @@ where
             };
             on_progress(0.80, "Compiling kowa-lski [en] override layers...");
             let pack = parse_kowa_lski_layers(&layers, &sha)?;
-            finalize_external_sync(source, language, out_dir, pack, &mut on_progress)
+            finalize_external_sync(source, language, out_dir, pack, revision, &mut on_progress)
         }
         TranslationSourceId::RuzaLang => {
             let agent = build_http_agent()?;
-            on_progress(0.10, "Resolving notnedar/ruza-lang main commit SHA...");
-            let sha = resolve_github_branch_sha(&agent, "notnedar", "ruza-lang", "main")?;
+            on_progress(0.10, "Resolving notnedar/ruza-lang commit...");
+            let sha = resolve_commit(source, revision, || {
+                resolve_github_branch_sha(&agent, "notnedar", "ruza-lang", "main")
+            })?;
             let full_name = format!("full-{language}-{RUZA_SUPPORTED_REVISION}.json");
             let ui_name = format!("static-ui-{language}-{RUZA_SUPPORTED_REVISION}.json");
             let builtin_name = format!("builtin_{language}.bin.gz");
             let raw_root = format!("https://raw.githubusercontent.com/notnedar/ruza-lang/{sha}");
-            on_progress(0.30, &format!("Downloading Ruza-Lang {full_name}..."));
+            on_progress(
+                0.30,
+                &format!(
+                    "Downloading Ruza-Lang {full_name} ({})...",
+                    describe_commit(revision, &sha)
+                ),
+            );
             let full_json = http_get_with_agent(
                 &agent,
                 &format!("{raw_root}/patches/{full_name}"),
@@ -351,7 +421,7 @@ where
                 RUZA_SUPPORTED_REVISION,
                 &sha,
             )?;
-            finalize_external_sync(source, language, out_dir, pack, &mut on_progress)
+            finalize_external_sync(source, language, out_dir, pack, revision, &mut on_progress)
         }
     }
 }
@@ -361,6 +431,7 @@ fn finalize_external_sync<F>(
     language: &str,
     out_dir: &Path,
     pack: ExternalSourcePack,
+    revision: UpstreamRevision,
     on_progress: &mut F,
 ) -> Result<SyncedSourceOutcome>
 where
@@ -375,6 +446,7 @@ where
         source,
         language: language.into(),
         upstream_ref: pack.provenance.upstream_ref.clone(),
+        revision: Some(revision),
         output_path: dest,
         output_sha256,
         entry_count,
