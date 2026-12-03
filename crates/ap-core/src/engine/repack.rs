@@ -1,10 +1,10 @@
 use super::baseline::{rel_path, BundleWorkspace};
 use crate::catalog::NewsCatalog;
 use crate::error::{PatchError, Result};
-use crate::hash::{crc32, md5_hex};
+use crate::hash::{crc32, md5_hex, sha256_hex};
 use crate::news::{fetch_and_splice_article, write_news_to_http_cache, NewsApplyOutcome};
 use crate::settings::{capture_taa_backup, format_async_shaders_config, PrefsStore, TaaBackup};
-use crate::tx::{InstallReceipt, StagedFile, TransactionManager};
+use crate::tx::{InstallReceipt, PatchedBundleSlice, StagedFile, TransactionManager};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ pub(super) fn stage_dirty_bundles_and_manifests(
     artwork_bundles: &HashSet<(String, usize)>,
     staged: &mut Vec<StagedFile>,
     report_progress: &mut dyn FnMut(f32, &str),
-) -> Result<()> {
+) -> Result<Vec<PatchedBundleSlice>> {
     let BundleWorkspace {
         mut pkg_manifests,
         pack_baselines,
@@ -36,6 +36,7 @@ pub(super) fn stage_dirty_bundles_and_manifests(
     type PackEditEntry = (PathBuf, HashMap<usize, Vec<u8>>);
     let mut pack_edits: HashMap<(String, usize), PackEditEntry> = HashMap::new();
     let mut dirty_packages: HashSet<String> = HashSet::new();
+    let mut patched_slices: Vec<PatchedBundleSlice> = Vec::new();
 
     let dirty_bundle_total = loaded_bundles.values().filter(|(_, _, b)| b.dirty).count();
     let mut dirty_bundle_done = 0usize;
@@ -92,6 +93,19 @@ pub(super) fn stage_dirty_bundles_and_manifests(
         let (_, orig_pack) = pack_baselines
             .get(&(pkg.clone(), pack_idx))
             .ok_or_else(|| PatchError::Format("missing cached pack baseline".into()))?;
+        let orig_pack_sha = sha256_hex(orig_pack);
+
+        for &b_id in bundle_replacements.keys() {
+            let brec = &m.manifest.bundles[b_id];
+            patched_slices.push(PatchedBundleSlice {
+                package: pkg.clone(),
+                pack_relative_path: rel.clone(),
+                original_pack_sha256: orig_pack_sha.clone(),
+                pack_offset: brec.pack_offset,
+                original_size: brec.file_size,
+                original_crc32: brec.crc32,
+            });
+        }
 
         let all_fit_in_place = bundle_replacements.iter().all(|(&b_id, rep)| {
             let brec = &m.manifest.bundles[b_id];
@@ -222,7 +236,14 @@ pub(super) fn stage_dirty_bundles_and_manifests(
         });
     }
 
-    Ok(())
+    patched_slices.sort_by(|a, b| {
+        a.package
+            .cmp(&b.package)
+            .then_with(|| a.pack_relative_path.cmp(&b.pack_relative_path))
+            .then_with(|| a.pack_offset.cmp(&b.pack_offset))
+    });
+
+    Ok(patched_slices)
 }
 
 /// Stage `AzurPromiliaJP_Data/boot.config` through the transactional pipeline so its exact

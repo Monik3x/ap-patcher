@@ -9,14 +9,21 @@ use crate::catalog::{
 use crate::channel::LoadedDataPack;
 use crate::codec::{decode_protected_metadata, extract_game_keys, GameKeys};
 use crate::error::{PatchError, Result};
-use crate::hash::sha256_hex;
+use crate::hash::{file_size_and_sha256, sha256_hex};
+use crate::health::{inspect_install_health, HealthCheckOptions, InstallHealthReport};
 use crate::news::NewsApplyOutcome;
+use crate::repair::{
+    has_interrupted_cache_repair, recover_interrupted_cache_repair_locked, repair_cache_with_prefs,
+    CacheRepairOptions, CacheRepairReport,
+};
 use crate::settings::{
     read_async_shaders, restore_taa, write_disable_taa, MemoryPrefsStore, PrefsStore,
 };
 use crate::sources::TranslationOverlay;
-use crate::tx::{InstallReceipt, StagedFile, TransactionManager};
-use crate::yooasset::load_package_manifest;
+use crate::tx::{
+    InstallReceipt, ReceiptBuildIdentity, StagedFile, TransactionManager, REPAIR_JOURNAL_FILENAME,
+};
+use crate::yooasset::{discover_package_manifests, list_temp_part_files, KNOWN_YOO_PACKAGES};
 use baseline::BundleWorkspace;
 use bundles::{
     patch_full_text_camera, patch_graphics, patch_packed_csvs, patch_static_ui,
@@ -60,6 +67,150 @@ impl Default for PatchOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageVersionDrift {
+    pub package: String,
+    pub receipt_version: String,
+    pub current_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BuildDrift {
+    /// No patch receipt installed (stock client).
+    Stock,
+    /// Installed receipt matches all observed current package versions and GameAssembly digest.
+    Aligned,
+    /// Confirmed game client or YooAsset package update since the receipt was written.
+    GameUpdated {
+        assembly_changed: bool,
+        changed_packages: Vec<PackageVersionDrift>,
+    },
+    /// Receipt build identity or current manifests are incomplete/unreadable; cannot prove alignment or drift.
+    Unknown { reason: String },
+}
+
+/// Infer legacy receipt package versions from recorded `manifest_<pkg>` filenames when a receipt
+/// predates explicit `package_versions` tracking (e.g. `0release_default_package_3299062.bytes`).
+pub fn infer_legacy_receipt_package_versions(receipt: &InstallReceipt) -> BTreeMap<String, String> {
+    let mut inferred = BTreeMap::new();
+    for rec in &receipt.files {
+        let Some(pkg) = rec.role.strip_prefix("manifest_") else {
+            continue;
+        };
+        if pkg.starts_with("hash_") {
+            continue;
+        }
+        let Some(stem) = Path::new(&rec.relative_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        else {
+            continue;
+        };
+        if let Some(ver) = stem.rsplit('_').next() {
+            if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) {
+                inferred.insert(pkg.to_string(), ver.to_string());
+            }
+        }
+    }
+    inferred
+}
+
+/// Compare an installed receipt against observed current build state without mislabeling
+/// unreadable manifests or missing legacy fields as confirmed game updates.
+pub fn evaluate_build_drift(
+    receipt: Option<&InstallReceipt>,
+    current_assembly_sha256: Option<&str>,
+    current_packages: &BTreeMap<String, String>,
+    manifest_errors: &BTreeMap<String, Vec<String>>,
+) -> BuildDrift {
+    let Some(r) = receipt else {
+        return BuildDrift::Stock;
+    };
+
+    let assembly_changed = match (r.assembly_sha256.as_deref(), current_assembly_sha256) {
+        (Some(rec_sha), Some(cur_sha)) => rec_sha != cur_sha,
+        _ => false,
+    };
+
+    let mut changed_packages = Vec::new();
+    let mut unverifiable_packages = Vec::new();
+
+    if !r.package_versions.is_empty() {
+        for (pkg, rec_ver) in &r.package_versions {
+            match current_packages.get(pkg) {
+                Some(cur_ver) if cur_ver != rec_ver => {
+                    changed_packages.push(PackageVersionDrift {
+                        package: pkg.clone(),
+                        receipt_version: rec_ver.clone(),
+                        current_version: cur_ver.clone(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    unverifiable_packages.push(pkg.clone());
+                }
+            }
+        }
+    } else {
+        let inferred = infer_legacy_receipt_package_versions(r);
+        for (pkg, rec_ver) in &inferred {
+            if let Some(cur_ver) = current_packages.get(pkg) {
+                if cur_ver != rec_ver {
+                    changed_packages.push(PackageVersionDrift {
+                        package: pkg.clone(),
+                        receipt_version: rec_ver.clone(),
+                        current_version: cur_ver.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if assembly_changed || !changed_packages.is_empty() {
+        return BuildDrift::GameUpdated {
+            assembly_changed,
+            changed_packages,
+        };
+    }
+
+    if r.package_versions.is_empty() && r.assembly_sha256.is_none() {
+        return BuildDrift::Unknown {
+            reason: "legacy receipt predates build-identity tracking".into(),
+        };
+    }
+
+    if r.assembly_sha256.is_some() && current_assembly_sha256.is_none() {
+        return BuildDrift::Unknown {
+            reason: "GameAssembly.dll is missing or unreadable".into(),
+        };
+    }
+
+    if !unverifiable_packages.is_empty() {
+        return BuildDrift::Unknown {
+            reason: format!(
+                "could not observe active manifest for receipt package(s): {}",
+                unverifiable_packages.join(", ")
+            ),
+        };
+    }
+
+    if !manifest_errors.is_empty() {
+        return BuildDrift::Unknown {
+            reason: format!(
+                "manifest load error(s) in package(s): {}",
+                manifest_errors
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+    }
+
+    BuildDrift::Aligned
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallStatus {
     pub game_root: PathBuf,
@@ -67,8 +218,15 @@ pub struct InstallStatus {
     pub assembly_sha256: Option<String>,
     pub async_shaders: bool,
     pub interrupted_transaction: bool,
+    #[serde(default)]
+    pub repair_journal_present: bool,
     pub installed_receipt: Option<InstallReceipt>,
     pub packages: BTreeMap<String, String>,
+    pub build_drift: BuildDrift,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manifest_errors: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub temp_part_files: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +242,10 @@ pub struct ApplyReport {
     pub csv_replaced: usize,
     pub sdk_replaced: usize,
     pub ui_layout_fields_patched: usize,
+    #[serde(default)]
+    pub ui_layout_objects_skipped: usize,
+    #[serde(default)]
+    pub ui_layout_assets_missing: usize,
     pub optional_mod_fields_patched: usize,
     pub graphics_replaced: usize,
     pub full_text_hooked: bool,
@@ -137,34 +299,54 @@ impl PatchEngine {
         TransactionManager::new(&self.game_root, &self.state_dir)
     }
 
-    /// Inspect an installation directory without modifying any files.
+    /// Inspect an installation directory without modifying any files or creating state directories.
     pub fn inspect_status(&self) -> Result<InstallStatus> {
         let data_dir = self.data_dir();
         let app_info = data_dir.join("app.info");
         let assembly = self.game_root.join("GameAssembly.dll");
         let valid_game_layout = data_dir.is_dir() && (app_info.is_file() || assembly.is_file());
         let assembly_sha256 = if assembly.is_file() {
-            Some(sha256_hex(&fs::read(&assembly)?))
+            Some(file_size_and_sha256(&assembly)?.1)
         } else {
             None
         };
         let async_shaders = read_async_shaders(&data_dir.join("boot.config")).unwrap_or(false);
         let tx = self.tx();
         let interrupted_transaction = tx.has_interrupted_transaction();
+        let repair_journal_present = self.state_dir.join(REPAIR_JOURNAL_FILENAME).is_file();
         let installed_receipt = tx.load_receipt()?;
 
         let mut packages = BTreeMap::new();
-        for pkg in [
-            "raw_base_package",
-            "default_package",
-            "static_package",
-            "raw_streaming_package",
-            "raw_nostreaming_package",
-        ] {
-            if let Ok(m) = load_package_manifest(&data_dir, pkg) {
-                packages.insert(pkg.to_string(), m.manifest.package_version);
+        let mut manifest_errors = BTreeMap::new();
+        let mut temp_part_files = BTreeMap::new();
+        for pkg in KNOWN_YOO_PACKAGES {
+            if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
+                if !disc.errors.is_empty() {
+                    // Never promote an older shipped manifest as active when a candidate failed
+                    // verification (the corrupt file could be the true current manifest).
+                    manifest_errors.insert(
+                        (*pkg).to_string(),
+                        disc.errors
+                            .into_iter()
+                            .map(|e| format!("{}: {}", e.bytes_path.display(), e.error))
+                            .collect(),
+                    );
+                } else if let Some(active) = disc.manifests.first() {
+                    packages.insert((*pkg).to_string(), active.manifest.package_version.clone());
+                }
+            }
+            let parts = list_temp_part_files(&data_dir, pkg);
+            if !parts.is_empty() {
+                temp_part_files.insert((*pkg).to_string(), parts);
             }
         }
+
+        let build_drift = evaluate_build_drift(
+            installed_receipt.as_ref(),
+            assembly_sha256.as_deref(),
+            &packages,
+            &manifest_errors,
+        );
 
         Ok(InstallStatus {
             game_root: self.game_root.clone(),
@@ -172,8 +354,12 @@ impl PatchEngine {
             assembly_sha256,
             async_shaders,
             interrupted_transaction,
+            repair_journal_present,
             installed_receipt,
             packages,
+            build_drift,
+            manifest_errors,
+            temp_part_files,
         })
     }
 
@@ -336,6 +522,12 @@ impl PatchEngine {
                 "Interrupted transaction detected; run recover first".into(),
             ));
         }
+        if self.state_dir.join(REPAIR_JOURNAL_FILENAME).is_file() {
+            return Err(PatchError::Recovery(
+                "Interrupted cache repair journal detected; run 'ap-patch repair-cache' or 'ap-patch recover' first"
+                    .into(),
+            ));
+        }
 
         // Validate every requested optional mod feature up front against `mapping.optional_mods` (current scope).
         let available_features: BTreeSet<&str> = pack
@@ -362,6 +554,50 @@ impl PatchEngine {
         );
         let (keys, assembly_sha256) = self.extract_keys_with_assembly_sha(&pack.mapping)?;
         let data_dir = self.data_dir();
+
+        // Capture active package versions under the lock and fail fast if the game updated while patched.
+        let mut current_packages = BTreeMap::new();
+        let mut manifest_errors = BTreeMap::new();
+        for pkg in KNOWN_YOO_PACKAGES {
+            if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
+                if !disc.errors.is_empty() {
+                    manifest_errors.insert(
+                        (*pkg).to_string(),
+                        disc.errors
+                            .into_iter()
+                            .map(|e| format!("{}: {}", e.bytes_path.display(), e.error))
+                            .collect(),
+                    );
+                } else if let Some(active) = disc.manifests.first() {
+                    current_packages
+                        .insert((*pkg).to_string(), active.manifest.package_version.clone());
+                }
+            }
+        }
+        if let BuildDrift::GameUpdated {
+            assembly_changed,
+            changed_packages,
+        } = evaluate_build_drift(
+            prior_receipt.as_ref(),
+            Some(assembly_sha256.as_str()),
+            &current_packages,
+            &manifest_errors,
+        ) {
+            let mut details = Vec::new();
+            if assembly_changed {
+                details.push("GameAssembly.dll changed".to_string());
+            }
+            for d in &changed_packages {
+                details.push(format!(
+                    "{}: {} -> {}",
+                    d.package, d.receipt_version, d.current_version
+                ));
+            }
+            return Err(PatchError::Recovery(format!(
+                "game installation updated while patched ({}). Run 'ap-patch inspect health' and 'ap-patch repair-cache --retire-stale-receipt' (or launcher/in-game repair) before applying",
+                details.join(", ")
+            )));
+        }
 
         let mut staged: Vec<StagedFile> = Vec::new();
 
@@ -453,7 +689,7 @@ impl PatchEngine {
         };
 
         // 4. Rebuild dirty UnityFS bundles and stage packs/manifests.
-        stage_dirty_bundles_and_manifests(
+        let patched_slices = stage_dirty_bundles_and_manifests(
             workspace,
             &self.game_root,
             &data_dir,
@@ -525,7 +761,13 @@ impl PatchEngine {
             active_mods.push("disable_taa".into());
         }
 
-        let receipt = tx.finalize_transaction_with_source_locked(
+        let build_identity = ReceiptBuildIdentity {
+            assembly_sha256: Some(assembly_sha256),
+            package_versions: current_packages,
+            patched_slices,
+        };
+
+        let receipt = tx.finalize_transaction_with_identity_locked(
             &lock,
             prep,
             &catalog_idx.language,
@@ -533,6 +775,7 @@ impl PatchEngine {
             &pack.mapping.revision,
             &pack.catalog_gz_sha256,
             &pack.mapping_sha256,
+            build_identity,
             active_mods,
             opts.mob_distance_increase,
             opts.async_shaders,
@@ -561,6 +804,8 @@ impl PatchEngine {
             csv_replaced,
             sdk_replaced,
             ui_layout_fields_patched: ui_and_mods.ui_layout_fields_patched,
+            ui_layout_objects_skipped: ui_and_mods.ui_layout_objects_skipped,
+            ui_layout_assets_missing: ui_and_mods.ui_layout_assets_missing,
             optional_mod_fields_patched: ui_and_mods.optional_mod_fields_patched,
             graphics_replaced,
             full_text_hooked,
@@ -608,7 +853,48 @@ impl PatchEngine {
         Ok(count)
     }
 
+    /// Perform a read-only, single-pass health check of the game installation (launcher manifest
+    /// sizes, YooAsset packages, TempFiles, receipt files, and backups) without mutating disk or
+    /// creating `.ap-patcher-state`.
+    pub fn inspect_health(&self, opts: HealthCheckOptions) -> Result<InstallHealthReport> {
+        inspect_install_health(&self.game_root, &self.state_dir, opts)
+    }
+
+    /// Repair contaminated `.res/<pkg>/BundleFiles/*.r` cache archives offline from verified
+    /// backups, optionally purging unhealable cache overrides and retiring a stale post-update receipt.
+    pub fn repair_cache(&self, opts: CacheRepairOptions) -> Result<CacheRepairReport> {
+        #[cfg(windows)]
+        {
+            if opts.retire_stale_receipt
+                && self
+                    .tx()
+                    .load_receipt()?
+                    .and_then(|r| r.taa_backup)
+                    .is_some()
+            {
+                let mut reg = crate::settings::WindowsRegistryPrefsStore::yostar_jp();
+                return repair_cache_with_prefs(
+                    &self.game_root,
+                    &self.state_dir,
+                    opts,
+                    Some(&mut reg),
+                );
+            }
+        }
+        let none_store: Option<&mut MemoryPrefsStore> = None;
+        repair_cache_with_prefs(&self.game_root, &self.state_dir, opts, none_store)
+    }
+
     pub fn recover(&self) -> Result<usize> {
+        if !self.tx().has_interrupted_transaction() && has_interrupted_cache_repair(&self.state_dir)
+        {
+            let lock = self.tx().acquire_lock()?;
+            return recover_interrupted_cache_repair_locked(
+                &self.game_root,
+                &self.state_dir,
+                &lock,
+            );
+        }
         #[cfg(windows)]
         {
             let j = self.tx().load_journal()?;
@@ -629,9 +915,18 @@ impl PatchEngine {
 
     /// Recover interrupted files (including `boot.config`) and TAA settings under a single lock,
     /// retaining journal/receipt until BOTH file and settings recovery succeed.
+    /// If no apply WAL exists but an interrupted cache-repair journal exists, rolls back only the
+    /// cache repair journal without touching `gameplay-installed.json` or TAA backups.
     pub fn recover_with_prefs<S: PrefsStore>(&self, mut prefs: Option<&mut S>) -> Result<usize> {
         let tx = self.tx();
         let lock = tx.acquire_lock()?;
+        if !tx.has_interrupted_transaction() && has_interrupted_cache_repair(&self.state_dir) {
+            return recover_interrupted_cache_repair_locked(
+                &self.game_root,
+                &self.state_dir,
+                &lock,
+            );
+        }
         let (count, journal, stale_receipt) = tx.recover_files_locked(&lock)?;
 
         let taa_bak = journal

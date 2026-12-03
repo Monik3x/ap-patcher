@@ -1,5 +1,8 @@
 use md5::{Digest, Md5};
 use sha2::Sha256;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 /// Compute lowercase hex SHA-256 of bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -18,6 +21,63 @@ pub fn md5_hex(data: &[u8]) -> String {
 /// Compute standard IEEE CRC32 (used for YooAsset `.r` archive and bundle matching).
 pub fn crc32(data: &[u8]) -> u32 {
     crc32fast::hash(data)
+}
+
+/// Stream a file once to compute `(byte_len, crc32)` without loading it entirely into RAM.
+pub fn file_size_and_crc32(path: &Path) -> io::Result<(u64, u32)> {
+    let mut file = File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize()))
+}
+
+/// Stream a file once to compute `(byte_len, sha256_hex)` without loading it entirely into RAM.
+pub fn file_size_and_sha256(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+/// Stream a file once to compute `(byte_len, crc32, sha256_hex)` in a single I/O pass.
+pub fn file_size_crc32_and_sha256(path: &Path) -> io::Result<(u64, u32, String)> {
+    let mut file = File::open(path)?;
+    let mut crc_hasher = crc32fast::Hasher::new();
+    let mut sha_hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        crc_hasher.update(&buf[..n]);
+        sha_hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((
+        total,
+        crc_hasher.finalize(),
+        hex::encode(sha_hasher.finalize()),
+    ))
 }
 
 /// Unity Windows Registry PlayerPrefs key hash (DJB2 with XOR).

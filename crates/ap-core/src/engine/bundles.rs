@@ -25,6 +25,8 @@ struct GroupedObjectEdits {
 #[derive(Debug)]
 pub(super) struct UiAndModsOutcome {
     pub(super) ui_layout_fields_patched: usize,
+    pub(super) ui_layout_objects_skipped: usize,
+    pub(super) ui_layout_assets_missing: usize,
     pub(super) optional_mod_fields_patched: usize,
     pub(super) applied_optional_features: BTreeSet<String>,
 }
@@ -234,6 +236,8 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
     }
 
     let mut ui_layout_fields_patched = 0usize;
+    let mut ui_layout_objects_skipped = 0usize;
+    let mut ui_layout_assets_missing = 0usize;
     let mut optional_mod_fields_patched = 0usize;
     let mut applied_optional_features: BTreeSet<String> = BTreeSet::new();
 
@@ -248,6 +252,7 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                     "optional mod target asset '{asset}' not found in package '{pkg}'"
                 )));
             }
+            ui_layout_assets_missing += 1;
             continue;
         };
         let bundle = workspace.bundle_mut(&bkey);
@@ -271,7 +276,7 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                             if spec.optional_features.is_empty() =>
                         {
                             // Pure UI layout entry whose target object changed in a newer game build;
-                            // skip safely instead of aborting the whole translation apply.
+                            // unmatched layout targets are counted once after searching all nodes.
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -301,11 +306,16 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                     "optional mod target object path_id={path_id} not found in '{asset}'"
                 )));
             }
+            if spec.optional_features.is_empty() && !matched_path_ids.contains(path_id) {
+                ui_layout_objects_skipped += 1;
+            }
         }
     }
 
     Ok(UiAndModsOutcome {
         ui_layout_fields_patched,
+        ui_layout_objects_skipped,
+        ui_layout_assets_missing,
         optional_mod_fields_patched,
         applied_optional_features,
     })
@@ -704,6 +714,55 @@ mod tests {
             patch_ui_layouts_and_optional_mods(&mut ws1, &mapping, &vpool, &cat_idx, &opts_ui)
                 .unwrap();
         assert_eq!(out.ui_layout_fields_patched, 1);
+        assert_eq!(out.ui_layout_objects_skipped, 1);
+        assert_eq!(out.ui_layout_assets_missing, 0);
+
+        // 1b. If an earlier node mismatches checksum for path_id=200 but a later node matches,
+        //     path_id=200 must NOT be counted as skipped.
+        let mut multi_node_bundle = bundle.clone();
+        let mut stale_sf = sf.clone();
+        stale_sf.objects[1].data = 99.0f32.to_le_bytes().to_vec();
+        multi_node_bundle.nodes.insert(
+            0,
+            UnityFsNode {
+                path: "CAB-stale-first".into(),
+                flags: 4,
+                data: stale_sf.serialize(),
+            },
+        );
+        let mut ws1b = make_ws(multi_node_bundle);
+        let out_multi =
+            patch_ui_layouts_and_optional_mods(&mut ws1b, &mapping, &vpool, &cat_idx, &opts_ui)
+                .unwrap();
+        assert_eq!(out_multi.ui_layout_fields_patched, 1);
+        assert_eq!(out_multi.ui_layout_objects_skipped, 1);
+
+        // 1c. A layout object whose path_id disappeared from the bundle is also counted as skipped.
+        let mut mapping_missing_pid = mapping.clone();
+        mapping_missing_pid.ui_layouts[0]
+            .objects
+            .push(UnityObjectPatch {
+                path_id: 999,
+                class_id: CLASS_MONO_BEHAVIOUR,
+                source_sha256: "f".repeat(64),
+                fields: vec![TypedFieldEdit {
+                    path: "m_fontSize".into(),
+                    kind: FieldKind::Float,
+                    before: serde_json::json!(21.0),
+                    after: serde_json::json!(18.0),
+                }],
+            });
+        let mut ws1c = make_ws(bundle.clone());
+        let out_missing_pid = patch_ui_layouts_and_optional_mods(
+            &mut ws1c,
+            &mapping_missing_pid,
+            &vpool,
+            &cat_idx,
+            &opts_ui,
+        )
+        .unwrap();
+        assert_eq!(out_missing_pid.ui_layout_fields_patched, 1);
+        assert_eq!(out_missing_pid.ui_layout_objects_skipped, 2);
 
         // 2. Requested optional mod targeting stale path_id=100 MUST still fail with ChecksumMismatch.
         let mut ws2 = make_ws(bundle);

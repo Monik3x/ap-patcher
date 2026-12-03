@@ -4,7 +4,8 @@ use crate::tx::{InstallReceipt, TransactionManager};
 use crate::unityfs::UnityFsBundle;
 use crate::vstring::VStringPool;
 use crate::yooasset::{
-    list_package_manifests, locate_archive_file, ManifestOnDisk, YooManifest, PIPELINE_SCRIPTABLE,
+    discover_package_manifests, locate_archive_file_named, locate_shipped_archive_named,
+    ManifestOnDisk, YooManifest, PIPELINE_SCRIPTABLE,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,15 @@ pub(super) fn load_manifest_baseline(
     data_dir: &Path,
     package_name: &str,
 ) -> Result<ManifestOnDisk> {
-    for cand in list_package_manifests(data_dir, package_name)? {
+    let disc = discover_package_manifests(data_dir, package_name)?;
+    if let Some(first_err) = disc.errors.first() {
+        return Err(PatchError::Format(format!(
+            "package '{package_name}' has corrupt/unreadable manifest '{}': {} (refusing to fall back to an older manifest)",
+            first_err.bytes_path.display(),
+            first_err.error
+        )));
+    }
+    for cand in disc.manifests {
         let rel = rel_path(game_root, &cand.bytes_path)?;
         if let Some(orig_bytes) = tx.read_original_baseline_opt(&rel)? {
             let manifest = YooManifest::parse(&orig_bytes)?;
@@ -46,15 +55,89 @@ pub(super) fn load_manifest_baseline(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_archive_baseline(
     tx: &TransactionManager,
     game_root: &Path,
     data_dir: &Path,
     prior_receipt: Option<&InstallReceipt>,
     package_name: &str,
+    expected_filename: Option<&str>,
     expected_size: u64,
     expected_crc32: u32,
 ) -> Result<(PathBuf, Vec<u8>)> {
+    if let Some(name) = expected_filename {
+        let cache_rel = format!("AzurPromiliaJP_Data/.res/{package_name}/BundleFiles/{name}");
+        let cache_path = game_root.join(&cache_rel);
+        if cache_path.is_file() {
+            if let Some(receipt) = prior_receipt {
+                if let Some(rec) = receipt.files.iter().find(|r| r.relative_path == cache_rel) {
+                    if rec.originally_absent {
+                        // Verify our relocated cache override still matches the receipt before
+                        // reading the clean shipped baseline behind it.
+                        let _ = tx.read_original_baseline_opt(&rec.relative_path)?;
+                        let shipped = locate_shipped_archive_named(
+                            data_dir,
+                            package_name,
+                            name,
+                            expected_size,
+                            expected_crc32,
+                        )?;
+                        let rel = rel_path(game_root, &shipped)?;
+                        let bytes = tx.read_original_baseline(&rel)?;
+                        return Ok((shipped, bytes));
+                    }
+                    if rec.original_size == expected_size {
+                        let bytes = tx.read_original_baseline(&rec.relative_path)?;
+                        if crc32(&bytes) == expected_crc32 {
+                            return Ok((cache_path, bytes));
+                        }
+                    }
+                }
+            }
+            // Untracked cache override on disk: resolve directly with strict cache precedence
+            // (never bypass it using a shipped receipt entry).
+            let path = locate_archive_file_named(
+                data_dir,
+                package_name,
+                Some(name),
+                expected_size,
+                expected_crc32,
+            )?;
+            let rel = rel_path(game_root, &path)?;
+            let bytes = tx.read_original_baseline(&rel)?;
+            return Ok((path, bytes));
+        }
+
+        // No cache override on disk: check prior receipt for the matching shipped path.
+        if let Some(receipt) = prior_receipt {
+            let suffix = format!("/{name}");
+            let pkg_fragment = format!("/{package_name}/");
+            for rec in &receipt.files {
+                if !rec.originally_absent
+                    && rec.original_size == expected_size
+                    && rec.relative_path.contains(&pkg_fragment)
+                    && rec.relative_path.ends_with(&suffix)
+                {
+                    let bytes = tx.read_original_baseline(&rec.relative_path)?;
+                    if crc32(&bytes) == expected_crc32 {
+                        return Ok((game_root.join(&rec.relative_path), bytes));
+                    }
+                }
+            }
+        }
+        let path = locate_archive_file_named(
+            data_dir,
+            package_name,
+            Some(name),
+            expected_size,
+            expected_crc32,
+        )?;
+        let rel = rel_path(game_root, &path)?;
+        let bytes = tx.read_original_baseline(&rel)?;
+        return Ok((path, bytes));
+    }
+
     let pkg_fragment = format!("/{package_name}/");
     if let Some(receipt) = prior_receipt {
         for rec in &receipt.files {
@@ -69,7 +152,8 @@ pub(super) fn read_archive_baseline(
             }
         }
     }
-    let path = locate_archive_file(data_dir, package_name, expected_size, expected_crc32)?;
+    let path =
+        locate_archive_file_named(data_dir, package_name, None, expected_size, expected_crc32)?;
     let rel = rel_path(game_root, &path)?;
     let bytes = tx.read_original_baseline(&rel)?;
     Ok((path, bytes))
@@ -148,6 +232,7 @@ impl<'a> BundleWorkspace<'a> {
             {
                 let p_idx = brec.pack_file_index as usize;
                 let pf = &m.manifest.pack_files[p_idx];
+                let expected_name = pf.filename();
                 let pkey = (pkg.to_string(), p_idx);
                 if !self.pack_baselines.contains_key(&pkey) {
                     let (p, bytes) = read_archive_baseline(
@@ -156,6 +241,7 @@ impl<'a> BundleWorkspace<'a> {
                         self.data_dir,
                         self.prior_receipt,
                         pkg,
+                        expected_name.as_deref(),
                         pf.size,
                         pf.crc32,
                     )?;
@@ -171,12 +257,14 @@ impl<'a> BundleWorkspace<'a> {
                 }
                 (p_idx, p.clone(), full[off..off + sz].to_vec())
             } else {
+                let expected_name = m.manifest.expected_archive_filename_for_bundle(b_id);
                 let (p, bytes) = read_archive_baseline(
                     self.tx,
                     self.game_root,
                     self.data_dir,
                     self.prior_receipt,
                     pkg,
+                    expected_name.as_deref(),
                     brec.file_size,
                     brec.crc32,
                 )?;
@@ -191,5 +279,72 @@ impl<'a> BundleWorkspace<'a> {
 
     pub(super) fn bundle_mut(&mut self, key: &(String, usize)) -> &mut UnityFsBundle {
         &mut self.loaded_bundles.get_mut(key).unwrap().2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::StagedFile;
+    use std::fs;
+
+    #[test]
+    fn test_read_archive_baseline_does_not_bypass_new_cache_override_with_shipped_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("AZUPRO_JP");
+        let state = game.join(".ap-patcher-state");
+        let data_dir = game.join("AzurPromiliaJP_Data");
+        let sa_dir = data_dir.join("StreamingAssets/.res/default_package");
+        let cache_dir = data_dir.join(".res/default_package/BundleFiles");
+        fs::create_dir_all(&sa_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let orig = b"SHIPPED_ORIG_EXACT_BYTES";
+        let patched = b"SHIPPED_PATC_EXACT_BYTES";
+        let sa_path = sa_dir.join("006iwep27zienxygbz9ziw.r");
+        fs::write(&sa_path, orig).unwrap();
+
+        let tx = TransactionManager::new(&game, &state);
+        let receipt = tx
+            .commit(
+                &[StagedFile {
+                    relative_path:
+                        "AzurPromiliaJP_Data/StreamingAssets/.res/default_package/006iwep27zienxygbz9ziw.r"
+                            .into(),
+                    role: "pack_default_package_0".into(),
+                    new_bytes: patched.to_vec(),
+                }],
+                "en",
+                "rev1",
+                "c",
+                "m",
+                vec![],
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+
+        // An untracked cache override appears under .res/default_package/BundleFiles/ after apply.
+        // Reapply MUST NOT silently return the shipped baseline behind it!
+        fs::write(
+            cache_dir.join("006iwep27zienxygbz9ziw.r"),
+            b"UNTRACKED_CACHE_OVERRIDE",
+        )
+        .unwrap();
+        let err = read_archive_baseline(
+            &tx,
+            &game,
+            &data_dir,
+            Some(&receipt),
+            "default_package",
+            Some("006iwep27zienxygbz9ziw.r"),
+            orig.len() as u64,
+            crc32(orig),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cache archive"));
     }
 }

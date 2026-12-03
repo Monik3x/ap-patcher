@@ -1,5 +1,6 @@
 use crate::error::{PatchError, Result};
-use crate::hash::{crc32, md5_hex};
+use crate::hash::{crc32, file_size_and_crc32, md5_hex};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,64 @@ pub const YOOASSET_MAGIC: u32 = 0x0059_4F4F; // "OOY\0"
 pub const YOOASSET_VERSION: &str = "2.3.1";
 pub const PIPELINE_RAW: &str = "RawFileBuildPipeline";
 pub const PIPELINE_SCRIPTABLE: &str = "ScriptableBuildPipeline";
+
+/// Standard YooAsset package names shipped by Azur Promilia (JP PC).
+pub const KNOWN_YOO_PACKAGES: &[&str] = &[
+    "raw_base_package",
+    "default_package",
+    "static_package",
+    "raw_streaming_package",
+    "raw_nostreaming_package",
+];
+
+const BASE38_RADIX: u128 = 38;
+const BASE38_LOW_MOD: u128 = 9_065_737_908_494_995_456; // 38^12
+const BASE38_ALPHABET: &[u8; 38] = b"\x000123456789abcdefghijklmnopqrstuvwxyz.";
+
+/// Decode a YooAsset base-38 packed `(u_hi, u_lo)` filename/stem pair (`n = u_hi * 38^12 + u_lo`).
+/// Returns `None` for zeroed/synthetic records or invalid digits.
+pub fn decode_yoo_base38(u_hi: u64, u_lo: u64) -> Option<String> {
+    if (u_lo as u128) >= BASE38_LOW_MOD {
+        return None;
+    }
+    let mut n = (u_hi as u128)
+        .checked_mul(BASE38_LOW_MOD)?
+        .checked_add(u_lo as u128)?;
+    if n == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(24);
+    while n > 0 {
+        let r = (n % BASE38_RADIX) as usize;
+        n /= BASE38_RADIX;
+        if r == 0 {
+            return None;
+        }
+        out.push(BASE38_ALPHABET[r]);
+    }
+    out.reverse();
+    String::from_utf8(out).ok()
+}
+
+/// Encode an ASCII YooAsset filename or stem (`[0-9a-z.]`) into `(u_hi, u_lo)` base-38 words.
+pub fn encode_yoo_base38(text: &str) -> Option<(u64, u64)> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut n = 0u128;
+    for b in text.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0' + 1) as u128,
+            b'a'..=b'z' => (b - b'a' + 11) as u128,
+            b'.' => 37u128,
+            _ => return None,
+        };
+        n = n.checked_mul(BASE38_RADIX)?.checked_add(digit)?;
+    }
+    let u_hi = u64::try_from(n / BASE38_LOW_MOD).ok()?;
+    let u_lo = (n % BASE38_LOW_MOD) as u64;
+    Some((u_hi, u_lo))
+}
 
 #[derive(Debug, Clone)]
 pub struct YooAssetEntry {
@@ -29,6 +88,45 @@ pub struct YooPackFileRecord {
     pub raw_fields: [u8; 48],
     pub size: u64,
     pub crc32: u32,
+}
+
+impl YooPackFileRecord {
+    /// Construct a `YooPackFileRecord` whose base-38 filename fields encode `filename` (e.g. `"abc.r"`).
+    pub fn with_filename(filename: &str, size: u64, crc: u32) -> Option<Self> {
+        let stem = filename.strip_suffix(".r")?;
+        let (f_hi, f_lo) = encode_yoo_base38(filename)?;
+        let (s_hi, s_lo) = encode_yoo_base38(stem)?;
+        let mut raw_fields = [0u8; 48];
+        raw_fields[0x00..0x08].copy_from_slice(&f_hi.to_le_bytes());
+        raw_fields[0x08..0x10].copy_from_slice(&f_lo.to_le_bytes());
+        raw_fields[0x10..0x18].copy_from_slice(&s_hi.to_le_bytes());
+        raw_fields[0x18..0x20].copy_from_slice(&s_lo.to_le_bytes());
+        raw_fields[0x20..0x28].copy_from_slice(&size.to_le_bytes());
+        raw_fields[0x2c..0x30].copy_from_slice(&crc.to_le_bytes());
+        Some(Self {
+            raw_fields,
+            size,
+            crc32: crc,
+        })
+    }
+
+    /// Decode the exact physical `.r` filename stored in `raw_fields[0x00..0x20]`, verified
+    /// against both the full-name and stem base-38 fields. Returns `None` for synthetic zeroed
+    /// test records or malformed fields.
+    pub fn filename(&self) -> Option<String> {
+        let f_hi = u64::from_le_bytes(self.raw_fields[0x00..0x08].try_into().ok()?);
+        let f_lo = u64::from_le_bytes(self.raw_fields[0x08..0x10].try_into().ok()?);
+        let s_hi = u64::from_le_bytes(self.raw_fields[0x10..0x18].try_into().ok()?);
+        let s_lo = u64::from_le_bytes(self.raw_fields[0x18..0x20].try_into().ok()?);
+        let full = decode_yoo_base38(f_hi, f_lo)?;
+        let stem = decode_yoo_base38(s_hi, s_lo)?;
+        if full.strip_suffix(".r") == Some(stem.as_str()) && !stem.is_empty() && !stem.contains('.')
+        {
+            Some(full)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,35 +272,34 @@ impl YooManifest {
         let mut pack_files = Vec::new();
 
         if pipeline == PIPELINE_SCRIPTABLE {
-            let bd_count = c.read_u32()? as usize;
-            c.check_count(bd_count, 4, "bundle_deps")?;
-            bundle_deps.reserve(bd_count);
-            for _ in 0..bd_count {
-                bundle_deps.push(c.read_u32()?);
+            let (bd, ex, pf) = parse_pack_sections(&mut c)?;
+            bundle_deps = bd;
+            extra_records = ex;
+            pack_files = pf;
+        } else if pipeline == PIPELINE_RAW {
+            // Real JP `RawFileBuildPipeline` manifests store the exact same `bundle_deps`,
+            // `extra_records`, and `pack_files` sections at the tail (mapping each bundle's
+            // `pack_file_index` to its exact `.r` filename). Keep synthetic raw manifests without
+            // pack sections working by keeping unparsed bytes in `trailing_bytes`.
+            if c.remaining() >= 12 {
+                let mut probe = Cursor {
+                    buf: c.buf,
+                    pos: c.pos,
+                };
+                if let Ok((bd, ex, pf)) = parse_pack_sections(&mut probe) {
+                    if !pf.is_empty()
+                        && bundles
+                            .iter()
+                            .all(|b| (b.pack_file_index as usize) < pf.len())
+                    {
+                        bundle_deps = bd;
+                        extra_records = ex;
+                        pack_files = pf;
+                        c.pos = probe.pos;
+                    }
+                }
             }
-            let ex_count = c.read_u32()? as usize;
-            c.check_count(ex_count, 16, "extra_records")?;
-            extra_records.reserve(ex_count);
-            for _ in 0..ex_count {
-                let mut rec = [0u8; 16];
-                rec.copy_from_slice(c.read_bytes(16)?);
-                extra_records.push(rec);
-            }
-            let pf_count = c.read_u32()? as usize;
-            c.check_count(pf_count, 48, "pack_files")?;
-            pack_files.reserve(pf_count);
-            for _ in 0..pf_count {
-                let mut raw = [0u8; 48];
-                raw.copy_from_slice(c.read_bytes(48)?);
-                let size = u64::from_le_bytes(raw[0x20..0x28].try_into().unwrap());
-                let crc = u32::from_le_bytes(raw[0x2c..0x30].try_into().unwrap());
-                pack_files.push(YooPackFileRecord {
-                    raw_fields: raw,
-                    size,
-                    crc32: crc,
-                });
-            }
-        } else if pipeline != PIPELINE_RAW {
+        } else {
             return Err(PatchError::Unsupported(format!(
                 "unsupported YooAsset pipeline '{pipeline}'"
             )));
@@ -218,7 +315,7 @@ impl YooManifest {
                 )));
             }
         }
-        if pipeline == PIPELINE_SCRIPTABLE && !pack_files.is_empty() {
+        if !pack_files.is_empty() {
             for (i, b) in bundles.iter().enumerate() {
                 if (b.pack_file_index as usize) >= pack_files.len() {
                     return Err(PatchError::Format(format!(
@@ -271,19 +368,24 @@ impl YooManifest {
             out.extend_from_slice(&d.to_le_bytes());
         }
 
+        let emit_pack_sections = self.pipeline == PIPELINE_SCRIPTABLE
+            || !self.pack_files.is_empty()
+            || !self.bundle_deps.is_empty()
+            || !self.extra_records.is_empty();
+
         out.extend_from_slice(&(self.bundles.len() as u32).to_le_bytes());
         for b in &self.bundles {
             let mut raw = b.raw_fields;
             raw[0..8].copy_from_slice(&b.file_size.to_le_bytes());
             raw[8..12].copy_from_slice(&b.crc32.to_le_bytes());
-            if self.pipeline == PIPELINE_SCRIPTABLE {
+            if emit_pack_sections {
                 raw[0x20..0x24].copy_from_slice(&b.pack_file_index.to_le_bytes());
                 raw[0x24..0x28].copy_from_slice(&b.pack_offset.to_le_bytes());
             }
             out.extend_from_slice(&raw);
         }
 
-        if self.pipeline == PIPELINE_SCRIPTABLE {
+        if emit_pack_sections {
             out.extend_from_slice(&(self.bundle_deps.len() as u32).to_le_bytes());
             for d in &self.bundle_deps {
                 out.extend_from_slice(&d.to_le_bytes());
@@ -309,6 +411,13 @@ impl YooManifest {
         self.assets.iter().find(|a| a.path_vstring_id == vstring_id)
     }
 
+    /// Resolve the expected `.r` archive filename for `bundle_id` when `pack_files` is present.
+    pub fn expected_archive_filename_for_bundle(&self, bundle_id: usize) -> Option<String> {
+        let b = self.bundles.get(bundle_id)?;
+        let pf = self.pack_files.get(b.pack_file_index as usize)?;
+        pf.filename()
+    }
+
     pub fn update_raw_bundle(&mut self, bundle_id: usize, new_bytes: &[u8]) -> Result<()> {
         let b = self
             .bundles
@@ -316,6 +425,13 @@ impl YooManifest {
             .ok_or_else(|| PatchError::Format(format!("bundle_id {bundle_id} out of range")))?;
         b.file_size = new_bytes.len() as u64;
         b.crc32 = crc32(new_bytes);
+        let p_idx = b.pack_file_index as usize;
+        if let Some(pf) = self.pack_files.get_mut(p_idx) {
+            if self.pipeline == PIPELINE_RAW {
+                pf.size = new_bytes.len() as u64;
+                pf.crc32 = b.crc32;
+            }
+        }
         Ok(())
     }
 
@@ -339,9 +455,60 @@ pub struct ManifestOnDisk {
     pub manifest: YooManifest,
 }
 
-/// Locate and verify all manifests for `package_name`, ordered by highest `package_version`
-/// first and preferring `.res/<pkg>` over `StreamingAssets` on equal versions.
-pub fn list_package_manifests(data_dir: &Path, package_name: &str) -> Result<Vec<ManifestOnDisk>> {
+/// Non-fatal manifest load error recorded during tolerant package discovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestLoadError {
+    pub bytes_path: PathBuf,
+    pub error: String,
+}
+
+/// Result of tolerant manifest discovery for a single package.
+#[derive(Debug, Clone)]
+pub struct PackageManifestDiscovery {
+    pub manifests: Vec<ManifestOnDisk>,
+    pub errors: Vec<ManifestLoadError>,
+}
+
+type PackSections = (Vec<u32>, Vec<[u8; 16]>, Vec<YooPackFileRecord>);
+
+fn parse_pack_sections(c: &mut Cursor<'_>) -> Result<PackSections> {
+    let bd_count = c.read_u32()? as usize;
+    c.check_count(bd_count, 4, "bundle_deps")?;
+    let mut bundle_deps = Vec::with_capacity(bd_count);
+    for _ in 0..bd_count {
+        bundle_deps.push(c.read_u32()?);
+    }
+    let ex_count = c.read_u32()? as usize;
+    c.check_count(ex_count, 16, "extra_records")?;
+    let mut extra_records = Vec::with_capacity(ex_count);
+    for _ in 0..ex_count {
+        let mut rec = [0u8; 16];
+        rec.copy_from_slice(c.read_bytes(16)?);
+        extra_records.push(rec);
+    }
+    let pf_count = c.read_u32()? as usize;
+    c.check_count(pf_count, 48, "pack_files")?;
+    let mut pack_files = Vec::with_capacity(pf_count);
+    for _ in 0..pf_count {
+        let mut raw = [0u8; 48];
+        raw.copy_from_slice(c.read_bytes(48)?);
+        let size = u64::from_le_bytes(raw[0x20..0x28].try_into().unwrap());
+        let crc = u32::from_le_bytes(raw[0x2c..0x30].try_into().unwrap());
+        pack_files.push(YooPackFileRecord {
+            raw_fields: raw,
+            size,
+            crc32: crc,
+        });
+    }
+    Ok((bundle_deps, extra_records, pack_files))
+}
+
+/// Discover and verify manifests for `package_name` without letting one corrupt historical
+/// `.bytes`/`.hash` pair hide valid manifests in the same package.
+pub fn discover_package_manifests(
+    data_dir: &Path,
+    package_name: &str,
+) -> Result<PackageManifestDiscovery> {
     let search_dirs = [
         data_dir
             .join(".res")
@@ -376,39 +543,90 @@ pub fn list_package_manifests(data_dir: &Path, package_name: &str) -> Result<Vec
         }
     }
 
-    if candidates.is_empty() {
-        return Err(PatchError::MissingContent(format!(
-            "no YooAsset manifest (.bytes + .hash) found for package '{package_name}'"
-        )));
-    }
-
     let mut parsed: Vec<(u64, usize, ManifestOnDisk)> = Vec::with_capacity(candidates.len());
+    let mut errors: Vec<ManifestLoadError> = Vec::new();
     for (order, (bytes_path, hash_path)) in candidates.into_iter().enumerate() {
-        let raw = fs::read(&bytes_path)?;
-        let expected_md5 = fs::read_to_string(&hash_path)?.trim().to_ascii_lowercase();
-        let actual_md5 = md5_hex(&raw);
-        if actual_md5 != expected_md5 {
-            return Err(PatchError::ChecksumMismatch {
-                target: bytes_path.display().to_string(),
-                expected: expected_md5,
-                actual: actual_md5,
-            });
+        let load_res = (|| -> Result<YooManifest> {
+            let raw = fs::read(&bytes_path)?;
+            let expected_md5 = fs::read_to_string(&hash_path)?.trim().to_ascii_lowercase();
+            let actual_md5 = md5_hex(&raw);
+            if actual_md5 != expected_md5 {
+                return Err(PatchError::ChecksumMismatch {
+                    target: bytes_path.display().to_string(),
+                    expected: expected_md5,
+                    actual: actual_md5,
+                });
+            }
+            YooManifest::parse(&raw)
+        })();
+
+        match load_res {
+            Ok(manifest) => {
+                let ver_num = manifest.package_version.parse::<u64>().unwrap_or(0);
+                parsed.push((
+                    ver_num,
+                    order,
+                    ManifestOnDisk {
+                        package_name: package_name.to_string(),
+                        bytes_path,
+                        hash_path,
+                        manifest,
+                    },
+                ));
+            }
+            Err(e) => {
+                errors.push(ManifestLoadError {
+                    bytes_path,
+                    error: e.to_string(),
+                });
+            }
         }
-        let manifest = YooManifest::parse(&raw)?;
-        let ver_num = manifest.package_version.parse::<u64>().unwrap_or(0);
-        parsed.push((
-            ver_num,
-            order,
-            ManifestOnDisk {
-                package_name: package_name.to_string(),
-                bytes_path,
-                hash_path,
-                manifest,
-            },
-        ));
     }
     parsed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(parsed.into_iter().map(|(_, _, m)| m).collect())
+    Ok(PackageManifestDiscovery {
+        manifests: parsed.into_iter().map(|(_, _, m)| m).collect(),
+        errors,
+    })
+}
+
+/// Locate and verify all manifests for `package_name`, ordered by highest `package_version`
+/// first and preferring `.res/<pkg>` over `StreamingAssets` on equal versions.
+pub fn list_package_manifests(data_dir: &Path, package_name: &str) -> Result<Vec<ManifestOnDisk>> {
+    let discovery = discover_package_manifests(data_dir, package_name)?;
+    if !discovery.manifests.is_empty() {
+        return Ok(discovery.manifests);
+    }
+    if let Some(first_err) = discovery.errors.into_iter().next() {
+        return Err(PatchError::Format(format!(
+            "failed to load manifest '{}': {}",
+            first_err.bytes_path.display(),
+            first_err.error
+        )));
+    }
+    Err(PatchError::MissingContent(format!(
+        "no YooAsset manifest (.bytes + .hash) found for package '{package_name}'"
+    )))
+}
+
+/// List `.part` temporary download filenames under `.res/<package_name>/TempFiles/` (metadata-only).
+pub fn list_temp_part_files(data_dir: &Path, package_name: &str) -> Vec<String> {
+    let temp_dir = data_dir.join(".res").join(package_name).join("TempFiles");
+    let Ok(entries) = fs::read_dir(&temp_dir) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("part") {
+                p.file_name().map(|n| n.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    parts.sort();
+    parts
 }
 
 /// Locate the active manifest for `package_name` under `.res/<pkg>/ManifestFiles`, `.res/<pkg>`,
@@ -424,15 +642,110 @@ pub fn load_package_manifest(data_dir: &Path, package_name: &str) -> Result<Mani
         })
 }
 
-/// Locate a `.r` archive file matching `(expected_size, expected_crc32)` inside a package's `BundleFiles` or `StreamingAssets`.
-pub fn locate_archive_file(
+fn find_matching_temp_files(
     data_dir: &Path,
     package_name: &str,
+    expected_filename: Option<&str>,
+    expected_size: u64,
+    expected_crc: u32,
+) -> Vec<String> {
+    let temp_dir = data_dir.join(".res").join(package_name).join("TempFiles");
+    if !temp_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    if let Some(name) = expected_filename {
+        let direct = temp_dir.join(format!("{name}.part"));
+        if direct.is_file() {
+            if let Ok((sz, crc)) = file_size_and_crc32(&direct) {
+                if sz == expected_size && crc == expected_crc {
+                    let label = direct
+                        .strip_prefix(data_dir)
+                        .unwrap_or(&direct)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    matches.push(label);
+                    return matches;
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() == expected_size {
+                    if let Ok((_, crc)) = file_size_and_crc32(&path) {
+                        if crc == expected_crc {
+                            let label = path
+                                .strip_prefix(data_dir)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            matches.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    matches
+}
+
+/// Locate a `.r` archive file matching `(expected_size, expected_crc32)` inside a package's
+/// `BundleFiles` or `StreamingAssets`. When `expected_filename` is known (from the manifest's
+/// base-38 pack record), resolves in O(1) and honors YooAsset cache precedence: a corrupt file in
+/// `.res/<pkg>/BundleFiles/<name>` fails loudly instead of silently falling through to a clean
+/// shipped copy under `StreamingAssets/`.
+pub fn locate_archive_file_named(
+    data_dir: &Path,
+    package_name: &str,
+    expected_filename: Option<&str>,
     expected_size: u64,
     expected_crc: u32,
 ) -> Result<PathBuf> {
-    let search_dirs = [
-        data_dir.join(".res").join(package_name).join("BundleFiles"),
+    locate_archive_file_impl(
+        data_dir,
+        package_name,
+        expected_filename,
+        expected_size,
+        expected_crc,
+        false,
+    )
+}
+
+/// Locate the clean shipped `.r` archive under `StreamingAssets/.res/<pkg>/` after the caller
+/// has already verified a receipt-owned `originally_absent` cache override under `.res/<pkg>/BundleFiles/`.
+pub fn locate_shipped_archive_named(
+    data_dir: &Path,
+    package_name: &str,
+    expected_filename: &str,
+    expected_size: u64,
+    expected_crc: u32,
+) -> Result<PathBuf> {
+    locate_archive_file_impl(
+        data_dir,
+        package_name,
+        Some(expected_filename),
+        expected_size,
+        expected_crc,
+        true,
+    )
+}
+
+fn locate_archive_file_impl(
+    data_dir: &Path,
+    package_name: &str,
+    expected_filename: Option<&str>,
+    expected_size: u64,
+    expected_crc: u32,
+    skip_verified_cache_override: bool,
+) -> Result<PathBuf> {
+    let cache_dir = data_dir.join(".res").join(package_name).join("BundleFiles");
+    let shipped_dirs = [
         data_dir
             .join("StreamingAssets")
             .join(".res")
@@ -443,6 +756,67 @@ pub fn locate_archive_file(
             .join(package_name)
             .join("BundleFiles"),
     ];
+
+    if let Some(name) = expected_filename {
+        if !skip_verified_cache_override {
+            let cache_candidate = cache_dir.join(name);
+            if cache_candidate.is_file() {
+                let (actual_size, actual_crc) = file_size_and_crc32(&cache_candidate)?;
+                if actual_size == expected_size && actual_crc == expected_crc {
+                    return Ok(cache_candidate);
+                }
+                let label = cache_candidate
+                    .strip_prefix(data_dir)
+                    .unwrap_or(&cache_candidate)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Err(PatchError::MissingContent(format!(
+                    "cache archive '{label}' does not match active '{package_name}' manifest (expected size={expected_size} crc32=0x{expected_crc:08x}, actual size={actual_size} crc32=0x{actual_crc:08x}). The cache override appears modified or contaminated by an update while patched; run 'ap-patch inspect health' / 'ap-patch repair-cache' or launcher/in-game repair"
+                )));
+            }
+        }
+
+        let mut shipped_mismatch: Option<(String, u64, u32)> = None;
+        for dir in &shipped_dirs {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                let (actual_size, actual_crc) = file_size_and_crc32(&cand)?;
+                if actual_size == expected_size && actual_crc == expected_crc {
+                    return Ok(cand);
+                }
+                let label = cand
+                    .strip_prefix(data_dir)
+                    .unwrap_or(&cand)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                shipped_mismatch = Some((label, actual_size, actual_crc));
+            }
+        }
+
+        let temp_matches = find_matching_temp_files(
+            data_dir,
+            package_name,
+            Some(name),
+            expected_size,
+            expected_crc,
+        );
+        let mut detail = format!(
+            "archive '{name}' matching size={expected_size} crc32=0x{expected_crc:08x} not found in package '{package_name}'"
+        );
+        if !temp_matches.is_empty() {
+            detail.push_str(&format!(
+                "; found matching incomplete download in TempFiles ({}). Launch the game once or run launcher/in-game repair so YooAsset finishes committing downloads, then retry",
+                temp_matches.join(", ")
+            ));
+        } else if let Some((label, actual_size, actual_crc)) = shipped_mismatch {
+            detail.push_str(&format!(
+                "; shipped file '{label}' has mismatched content (actual size={actual_size} crc32=0x{actual_crc:08x}). Restore clean JP files or run launcher/in-game repair"
+            ));
+        }
+        return Err(PatchError::MissingContent(detail));
+    }
+
+    let search_dirs = [cache_dir, shipped_dirs[0].clone(), shipped_dirs[1].clone()];
     let mut size_mismatches: Vec<(String, u32)> = Vec::new();
     for dir in &search_dirs {
         if !dir.is_dir() {
@@ -459,8 +833,7 @@ pub fn locate_archive_file(
             }
             let meta = entry.metadata()?;
             if meta.len() == expected_size {
-                let data = fs::read(&path)?;
-                let actual = crc32(&data);
+                let (_, actual) = file_size_and_crc32(&path)?;
                 if actual == expected_crc {
                     return Ok(path);
                 }
@@ -474,32 +847,8 @@ pub fn locate_archive_file(
         }
     }
 
-    let mut temp_matches: Vec<String> = Vec::new();
-    let temp_dir = data_dir.join(".res").join(package_name).join("TempFiles");
-    if temp_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&temp_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    if meta.len() == expected_size {
-                        if let Ok(data) = fs::read(&path) {
-                            if crc32(&data) == expected_crc {
-                                let label = path
-                                    .strip_prefix(data_dir)
-                                    .unwrap_or(&path)
-                                    .to_string_lossy()
-                                    .replace('\\', "/");
-                                temp_matches.push(label);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let temp_matches =
+        find_matching_temp_files(data_dir, package_name, None, expected_size, expected_crc);
 
     let mut detail = format!(
         "archive matching size={expected_size} crc32=0x{expected_crc:08x} not found in package '{package_name}'"
@@ -521,6 +870,16 @@ pub fn locate_archive_file(
         ));
     }
     Err(PatchError::MissingContent(detail))
+}
+
+/// Locate a `.r` archive file matching `(expected_size, expected_crc32)` inside a package's `BundleFiles` or `StreamingAssets`.
+pub fn locate_archive_file(
+    data_dir: &Path,
+    package_name: &str,
+    expected_size: u64,
+    expected_crc: u32,
+) -> Result<PathBuf> {
+    locate_archive_file_named(data_dir, package_name, None, expected_size, expected_crc)
 }
 
 #[cfg(test)]
@@ -629,5 +988,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found, clean_path);
+    }
+
+    #[test]
+    fn test_base38_filename_roundtrip_and_cache_override_precedence() {
+        for name in [
+            "006iwep27zienxygbz9ziw.r",
+            "0hgdzxjlellgtst3q0rva.r",
+            "qdfevq5hs3qgubrgdwoyua.r",
+        ] {
+            let rec = YooPackFileRecord::with_filename(name, 1234, 0x1234_5678).unwrap();
+            assert_eq!(rec.filename().as_deref(), Some(name));
+        }
+        let zeroed = YooPackFileRecord {
+            raw_fields: [0u8; 48],
+            size: 100,
+            crc32: 0,
+        };
+        assert_eq!(zeroed.filename(), None);
+
+        // PIPELINE_RAW manifest with pack_files parses and round-trips byte-identically.
+        let pf =
+            YooPackFileRecord::with_filename("er7xoolkavfru9mijeg.r", 16, 0x1122_3344).unwrap();
+        let raw_m = YooManifest {
+            version: YOOASSET_VERSION.into(),
+            header_flags: [0; 11],
+            pipeline: PIPELINE_RAW.into(),
+            package_name: "raw_base_package".into(),
+            package_version: "3330236".into(),
+            package_note: String::new(),
+            assets: vec![YooAssetEntry {
+                bundle_id: 0,
+                path_vstring_id: 1,
+                extra: [0; 4],
+            }],
+            asset_deps: vec![],
+            bundles: vec![YooBundleRecord {
+                file_size: 16,
+                crc32: 0x1122_3344,
+                raw_fields: [0u8; 56],
+                pack_file_index: 0,
+                pack_offset: 0,
+            }],
+            bundle_deps: vec![],
+            extra_records: vec![[0u8; 16]],
+            pack_files: vec![pf],
+            trailing_bytes: vec![],
+        };
+        let ser = raw_m.serialize().unwrap();
+        let parsed = YooManifest::parse(&ser).unwrap();
+        assert_eq!(parsed.pack_files.len(), 1);
+        assert_eq!(
+            parsed.expected_archive_filename_for_bundle(0).as_deref(),
+            Some("er7xoolkavfru9mijeg.r")
+        );
+        assert_eq!(parsed.serialize().unwrap(), ser);
+
+        // Cache override precedence: corrupt cache file MUST fail loudly even if a clean copy
+        // exists in StreamingAssets under the same name.
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let cache_dir = data_dir.join(".res/default_package/BundleFiles");
+        let shipped_dir = data_dir.join("StreamingAssets/.res/default_package");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&shipped_dir).unwrap();
+        let clean = b"CLEAN_SHIPPED_ARCHIVE";
+        let corrupt = b"DIRTY_CACHE_OVERRIDE!";
+        fs::write(shipped_dir.join("qdfevq5hs3qgubrgdwoyua.r"), clean).unwrap();
+        fs::write(cache_dir.join("qdfevq5hs3qgubrgdwoyua.r"), corrupt).unwrap();
+
+        let err = locate_archive_file_named(
+            data_dir,
+            "default_package",
+            Some("qdfevq5hs3qgubrgdwoyua.r"),
+            clean.len() as u64,
+            crc32(clean),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cache archive"));
+        assert!(err.contains("qdfevq5hs3qgubrgdwoyua.r"));
+
+        // Removing the corrupt cache override lets the clean shipped copy resolve immediately.
+        fs::remove_file(cache_dir.join("qdfevq5hs3qgubrgdwoyua.r")).unwrap();
+        let ok_path = locate_archive_file_named(
+            data_dir,
+            "default_package",
+            Some("qdfevq5hs3qgubrgdwoyua.r"),
+            clean.len() as u64,
+            crc32(clean),
+        )
+        .unwrap();
+        assert_eq!(ok_path, shipped_dir.join("qdfevq5hs3qgubrgdwoyua.r"));
+
+        // Tolerant manifest discovery survives one corrupt historical .hash without hiding valid active manifest.
+        let mdir = data_dir.join(".res/raw_base_package/ManifestFiles");
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("0release_raw_base_package_3330236.bytes"), &ser).unwrap();
+        fs::write(
+            mdir.join("0release_raw_base_package_3330236.hash"),
+            md5_hex(&ser),
+        )
+        .unwrap();
+        fs::write(mdir.join("0release_raw_base_package_3299062.bytes"), b"bad").unwrap();
+        fs::write(
+            mdir.join("0release_raw_base_package_3299062.hash"),
+            "00000000000000000000000000000000",
+        )
+        .unwrap();
+        let disc = discover_package_manifests(data_dir, "raw_base_package").unwrap();
+        assert_eq!(disc.manifests.len(), 1);
+        assert_eq!(disc.manifests[0].manifest.package_version, "3330236");
+        assert_eq!(disc.errors.len(), 1);
     }
 }

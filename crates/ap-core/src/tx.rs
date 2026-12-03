@@ -1,15 +1,42 @@
 use crate::error::{PatchError, Result};
-use crate::hash::sha256_hex;
+use crate::hash::{file_size_and_sha256, sha256_hex};
 use crate::settings::TaaBackup;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub const RECEIPT_FILENAME: &str = "gameplay-installed.json";
 pub const TRANSACTION_FILENAME: &str = "gameplay-transaction.json";
+pub const REPAIR_JOURNAL_FILENAME: &str = "cache-repair-transaction.json";
 pub const LOCK_FILENAME: &str = ".ap-patcher.lock";
+
+/// Records a single packed sub-bundle modified during apply so post-update cache healing can
+/// recover the exact original sub-bundle bytes directly from `.ap-patcher-state/originals/`
+/// even after a game update deletes the previous build's YooAsset manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatchedBundleSlice {
+    pub package: String,
+    /// Game-relative path of the source `.r` pack file that contained the clean original slice.
+    pub pack_relative_path: String,
+    /// SHA-256 of the clean original pack bytes (matches `<sha>.bak` in `originals/` when modified in place).
+    pub original_pack_sha256: String,
+    pub pack_offset: u32,
+    pub original_size: u64,
+    pub original_crc32: u32,
+}
+
+/// Game client build identity captured at apply time and stored in `InstallReceipt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReceiptBuildIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub package_versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patched_slices: Vec<PatchedBundleSlice>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilePatchRecord {
@@ -41,6 +68,12 @@ pub struct InstallReceipt {
     pub data_revision: String,
     pub catalog_sha256: String,
     pub mapping_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub package_versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patched_slices: Vec<PatchedBundleSlice>,
     pub mods: Vec<String>,
     pub mob_distance_increase: Option<u16>,
     pub prev_async_shaders: bool,
@@ -142,6 +175,10 @@ impl TransactionManager {
         self.journal_path().is_file()
     }
 
+    pub fn has_interrupted_cache_repair(&self) -> bool {
+        self.state_dir.join(REPAIR_JOURNAL_FILENAME).is_file()
+    }
+
     pub fn load_receipt(&self) -> Result<Option<InstallReceipt>> {
         let p = self.receipt_path();
         if !p.is_file() {
@@ -237,6 +274,12 @@ impl TransactionManager {
         if self.has_interrupted_transaction() {
             return Err(PatchError::Recovery(
                 "An interrupted transaction journal exists; run recovery first".into(),
+            ));
+        }
+        if self.has_interrupted_cache_repair() {
+            return Err(PatchError::Recovery(
+                "An interrupted cache repair journal exists; run recovery before starting a new patch transaction"
+                    .into(),
             ));
         }
 
@@ -496,6 +539,35 @@ impl TransactionManager {
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_transaction_with_source_locked(
         &self,
+        lock: &StateLock,
+        prep: PreparedTransaction,
+        language: &str,
+        source: Option<&str>,
+        data_revision: &str,
+        catalog_sha256: &str,
+        mapping_sha256: &str,
+        mods: Vec<String>,
+        mob_distance_increase: Option<u16>,
+        async_shaders: bool,
+    ) -> Result<InstallReceipt> {
+        self.finalize_transaction_with_identity_locked(
+            lock,
+            prep,
+            language,
+            source,
+            data_revision,
+            catalog_sha256,
+            mapping_sha256,
+            ReceiptBuildIdentity::default(),
+            mods,
+            mob_distance_increase,
+            async_shaders,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_transaction_with_identity_locked(
+        &self,
         _lock: &StateLock,
         prep: PreparedTransaction,
         language: &str,
@@ -503,6 +575,7 @@ impl TransactionManager {
         data_revision: &str,
         catalog_sha256: &str,
         mapping_sha256: &str,
+        build_identity: ReceiptBuildIdentity,
         mods: Vec<String>,
         mob_distance_increase: Option<u16>,
         async_shaders: bool,
@@ -515,6 +588,9 @@ impl TransactionManager {
             data_revision: data_revision.to_string(),
             catalog_sha256: catalog_sha256.to_string(),
             mapping_sha256: mapping_sha256.to_string(),
+            assembly_sha256: build_identity.assembly_sha256,
+            package_versions: build_identity.package_versions,
+            patched_slices: build_identity.patched_slices,
             mods,
             mob_distance_increase,
             prev_async_shaders: prep.true_prev_async,
@@ -575,6 +651,11 @@ impl TransactionManager {
                 "An interrupted transaction journal exists; run recovery before restoring".into(),
             ));
         }
+        if self.has_interrupted_cache_repair() {
+            return Err(PatchError::Recovery(
+                "An interrupted cache repair journal exists; run recovery before restoring".into(),
+            ));
+        }
         let receipt = self
             .load_receipt()?
             .ok_or_else(|| PatchError::Recovery("No installed patch receipt found".into()))?;
@@ -631,12 +712,25 @@ impl TransactionManager {
         Ok((restored, stale))
     }
 
+    /// Preflight every record before mutating any file on disk so a later conflict or corrupt
+    /// backup cannot leave an installation half-restored.
     fn restore_file_list(
         &self,
         files: &[FilePatchRecord],
-        skip_missing_cache_files: bool,
+        is_normal_restore: bool,
     ) -> Result<usize> {
-        let mut restored = 0usize;
+        enum PlannedAction<'a> {
+            RemoveCreated(PathBuf),
+            RestoreFromBackup {
+                target_path: PathBuf,
+                backup_path: PathBuf,
+                rec: &'a FilePatchRecord,
+            },
+        }
+
+        let mut plan: Vec<PlannedAction<'_>> = Vec::with_capacity(files.len());
+        let mut verified_backups: HashSet<String> = HashSet::new();
+
         for rec in files {
             let target_path = self.game_root.join(&rec.relative_path);
 
@@ -644,7 +738,7 @@ impl TransactionManager {
                 if !target_path.is_file() {
                     continue;
                 }
-                let cur_sha = sha256_hex(&fs::read(&target_path)?);
+                let (_, cur_sha) = file_size_and_sha256(&target_path)?;
                 let matches_pre_tx = rec.pre_tx_sha256.as_deref() == Some(cur_sha.as_str());
                 if cur_sha != rec.patched_sha256 && !matches_pre_tx {
                     return Err(PatchError::Recovery(format!(
@@ -652,37 +746,23 @@ impl TransactionManager {
                         rec.relative_path
                     )));
                 }
-                fs::remove_file(&target_path)?;
-                restored += 1;
+                plan.push(PlannedAction::RemoveCreated(target_path));
                 continue;
             }
 
-            if skip_missing_cache_files
-                && !target_path.is_file()
-                && rec.relative_path.starts_with("AzurPromiliaJP_Data/.res/")
-            {
-                // Removed by a game update's YooAsset cache cleanup; do not resurrect obsolete packs/manifests.
-                continue;
-            }
-
-            let backup_path = self.originals_dir().join(&rec.backup_name);
-            let backup_bytes = fs::read(&backup_path).map_err(|_| {
-                PatchError::Recovery(format!(
-                    "backup snapshot '{}' for '{}' is missing",
-                    rec.backup_name, rec.relative_path
-                ))
-            })?;
-            let backup_sha = sha256_hex(&backup_bytes);
-            if backup_sha != rec.original_sha256 {
-                return Err(PatchError::ChecksumMismatch {
-                    target: format!("backup snapshot {}", rec.backup_name),
-                    expected: rec.original_sha256.clone(),
-                    actual: backup_sha,
-                });
-            }
-
-            if target_path.is_file() {
-                let cur_sha = sha256_hex(&fs::read(&target_path)?);
+            if !target_path.is_file() {
+                if is_normal_restore {
+                    if rec.relative_path.starts_with("AzurPromiliaJP_Data/.res/") {
+                        // Removed by a game update's YooAsset cache cleanup; do not resurrect obsolete packs/manifests.
+                        continue;
+                    }
+                    return Err(PatchError::Recovery(format!(
+                        "tracked file '{}' is missing on disk; refusing to resurrect an obsolete shipped file (run 'ap-patch inspect health' or launcher repair)",
+                        rec.relative_path
+                    )));
+                }
+            } else {
+                let (_, cur_sha) = file_size_and_sha256(&target_path)?;
                 if cur_sha == rec.original_sha256 {
                     continue;
                 }
@@ -695,16 +775,68 @@ impl TransactionManager {
                 }
             }
 
-            write_atomic(&target_path, &backup_bytes)?;
-            let verify_sha = sha256_hex(&fs::read(&target_path)?);
-            if verify_sha != rec.original_sha256 {
-                return Err(PatchError::ChecksumMismatch {
-                    target: rec.relative_path.clone(),
-                    expected: rec.original_sha256.clone(),
-                    actual: verify_sha,
-                });
+            let backup_path = self.originals_dir().join(&rec.backup_name);
+            if verified_backups.insert(rec.backup_name.clone()) {
+                let (_, backup_sha) = file_size_and_sha256(&backup_path).map_err(|_| {
+                    PatchError::Recovery(format!(
+                        "backup snapshot '{}' for '{}' is missing",
+                        rec.backup_name, rec.relative_path
+                    ))
+                })?;
+                if backup_sha != rec.original_sha256 {
+                    return Err(PatchError::ChecksumMismatch {
+                        target: format!("backup snapshot {}", rec.backup_name),
+                        expected: rec.original_sha256.clone(),
+                        actual: backup_sha,
+                    });
+                }
             }
-            restored += 1;
+
+            plan.push(PlannedAction::RestoreFromBackup {
+                target_path,
+                backup_path,
+                rec,
+            });
+        }
+
+        let mut restored = 0usize;
+        for action in plan {
+            match action {
+                PlannedAction::RemoveCreated(target_path) => {
+                    fs::remove_file(&target_path)?;
+                    restored += 1;
+                }
+                PlannedAction::RestoreFromBackup {
+                    target_path,
+                    backup_path,
+                    rec,
+                } => {
+                    let backup_bytes = fs::read(&backup_path).map_err(|_| {
+                        PatchError::Recovery(format!(
+                            "backup snapshot '{}' for '{}' is missing",
+                            rec.backup_name, rec.relative_path
+                        ))
+                    })?;
+                    let backup_sha = sha256_hex(&backup_bytes);
+                    if backup_sha != rec.original_sha256 {
+                        return Err(PatchError::ChecksumMismatch {
+                            target: format!("backup snapshot {}", rec.backup_name),
+                            expected: rec.original_sha256.clone(),
+                            actual: backup_sha,
+                        });
+                    }
+                    write_atomic(&target_path, &backup_bytes)?;
+                    let (_, verify_sha) = file_size_and_sha256(&target_path)?;
+                    if verify_sha != rec.original_sha256 {
+                        return Err(PatchError::ChecksumMismatch {
+                            target: rec.relative_path.clone(),
+                            expected: rec.original_sha256.clone(),
+                            actual: verify_sha,
+                        });
+                    }
+                    restored += 1;
+                }
+            }
         }
         Ok(restored)
     }
@@ -718,6 +850,22 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
+    write_atomic_with_pre_replace_check(target, bytes, || Ok(()))
+}
+
+/// Guarded atomic replace for existing verified directories: never creates missing parent
+/// directories, validates `check` BEFORE exclusively creating (`create_new`) and fsyncing the
+/// sibling temp file, and re-validates `check` immediately before the atomic replace syscall.
+pub(crate) fn write_atomic_with_pre_replace_check<F>(
+    target: &Path,
+    bytes: &[u8],
+    mut check: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    check()?;
+
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
@@ -727,9 +875,14 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     ));
     {
         use std::io::Write;
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+    }
+
+    if let Err(e) = check() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
 
     #[cfg(windows)]
@@ -1055,5 +1208,81 @@ mod tests {
             "must not resurrect deleted .res/ cache file"
         );
         assert_eq!(fs::read(&resources).unwrap(), b"RES_ORIG");
+    }
+
+    #[test]
+    fn test_restore_preflights_before_mutation_and_refuses_missing_shipped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        let state = dir.path().join("state");
+        let f1 = game.join("AzurPromiliaJP_Data/resources.assets");
+        let f2 = game.join("AzurPromiliaJP_Data/boot.config");
+        fs::create_dir_all(f1.parent().unwrap()).unwrap();
+        fs::write(&f1, b"ORIG_RES").unwrap();
+        fs::write(&f2, b"ORIG_BOOT").unwrap();
+
+        let tx = TransactionManager::new(&game, &state);
+        tx.commit(
+            &[
+                StagedFile {
+                    relative_path: "AzurPromiliaJP_Data/resources.assets".into(),
+                    role: "resources".into(),
+                    new_bytes: b"PATCHED_RES".to_vec(),
+                },
+                StagedFile {
+                    relative_path: "AzurPromiliaJP_Data/boot.config".into(),
+                    role: "boot_config".into(),
+                    new_bytes: b"PATCHED_BOOT".to_vec(),
+                },
+            ],
+            "en",
+            "rev1",
+            "c1",
+            "m1",
+            vec![],
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Corrupt second file externally; preflight MUST reject before restoring the first file.
+        fs::write(&f2, b"EXTERNAL_UPDATE").unwrap();
+        assert!(tx.restore_from_receipt().is_err());
+        assert_eq!(
+            fs::read(&f1).unwrap(),
+            b"PATCHED_RES",
+            "preflight failure must not half-restore earlier files"
+        );
+        assert!(tx.load_receipt().unwrap().is_some());
+
+        // Restore f2 to patched, remove shipped f1; normal restore MUST NOT resurrect missing shipped file.
+        fs::write(&f2, b"PATCHED_BOOT").unwrap();
+        fs::remove_file(&f1).unwrap();
+        let err = tx.restore_from_receipt().unwrap_err().to_string();
+        assert!(err.contains("refusing to resurrect"));
+        assert!(!f1.exists());
+        assert_eq!(fs::read(&f2).unwrap(), b"PATCHED_BOOT");
+
+        // Legacy receipt JSON lacking build-identity fields must deserialize cleanly.
+        let legacy_json = r#"{
+            "schema": 1,
+            "created_at": "2026-12-01T00:00:00Z",
+            "language": "en",
+            "data_revision": "old-rev",
+            "catalog_sha256": "aa",
+            "mapping_sha256": "bb",
+            "mods": [],
+            "mob_distance_increase": null,
+            "prev_async_shaders": false,
+            "async_shaders": false,
+            "taa_backup": null,
+            "files": []
+        }"#;
+        let legacy: InstallReceipt = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.assembly_sha256.is_none());
+        assert!(legacy.package_versions.is_empty());
+        assert!(legacy.patched_slices.is_empty());
     }
 }

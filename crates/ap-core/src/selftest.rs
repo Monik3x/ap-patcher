@@ -1557,7 +1557,7 @@ mod tests {
             trailing_metadata: vec![],
         };
         let tex_bundle = make_unitycn_bundle(&cn, "CAB-reloc", tex_sf.serialize()).unwrap();
-        let sa_pack_path = sa_def_dir.join("sa_pack0.r");
+        let sa_pack_path = sa_def_dir.join("sapack0.r");
         fs::write(&sa_pack_path, &tex_bundle).unwrap();
         let orig_sa_sha = sha256_hex(&tex_bundle);
 
@@ -1592,11 +1592,12 @@ mod tests {
             bundles: vec![packed_bundle_rec(&tex_bundle, 0, 0)],
             bundle_deps: vec![],
             extra_records: vec![],
-            pack_files: vec![YooPackFileRecord {
-                raw_fields: [0; 48],
-                size: tex_bundle.len() as u64,
-                crc32: crc32(&tex_bundle),
-            }],
+            pack_files: vec![YooPackFileRecord::with_filename(
+                "sapack0.r",
+                tex_bundle.len() as u64,
+                crc32(&tex_bundle),
+            )
+            .unwrap()],
             trailing_bytes: vec![],
         };
         let def_m_bytes = def_manifest.serialize().unwrap();
@@ -1698,7 +1699,7 @@ mod tests {
             sha256_hex(&fs::read(&sa_m_path).unwrap()),
             orig_manifest_sha
         );
-        let override_path = def_res_dir.join("BundleFiles").join("sa_pack0.r");
+        let override_path = def_res_dir.join("BundleFiles").join("sapack0.r");
         assert!(override_path.is_file());
         assert!(cache_m_path.is_file());
         let override_bytes = fs::read(&override_path).unwrap();

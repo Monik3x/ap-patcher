@@ -55,12 +55,16 @@ pub(super) fn patch_gameplay_and_vstrings(
         })?
         .clone();
     let pool_bundle = raw_base_manifest.manifest.bundles[pool_entry.bundle_id as usize].clone();
+    let pool_filename = raw_base_manifest
+        .manifest
+        .expected_archive_filename_for_bundle(pool_entry.bundle_id as usize);
     let (pool_path, pool_enc) = read_archive_baseline(
         tx,
         game_root,
         data_dir,
         prior_receipt,
         "raw_base_package",
+        pool_filename.as_deref(),
         pool_bundle.file_size,
         pool_bundle.crc32,
     )?;
@@ -98,7 +102,7 @@ pub(super) fn patch_gameplay_and_vstrings(
         .and_then(|m| m.manifest.find_asset_by_vstring_id(table_vstring_id))
         .is_some();
 
-    let (table_pkg_name, table_bundle) = if table_in_streaming {
+    let (table_pkg_name, table_bundle, table_filename) = if table_in_streaming {
         let m = raw_streaming_manifest.as_ref().unwrap();
         let entry = m
             .manifest
@@ -106,7 +110,10 @@ pub(super) fn patch_gameplay_and_vstrings(
             .unwrap()
             .clone();
         let brec = m.manifest.bundles[entry.bundle_id as usize].clone();
-        ("raw_streaming_package", brec)
+        let fname = m
+            .manifest
+            .expected_archive_filename_for_bundle(entry.bundle_id as usize);
+        ("raw_streaming_package", brec, fname)
     } else {
         let entry = raw_base_manifest
             .manifest
@@ -119,7 +126,10 @@ pub(super) fn patch_gameplay_and_vstrings(
             })?
             .clone();
         let brec = raw_base_manifest.manifest.bundles[entry.bundle_id as usize].clone();
-        ("raw_base_package", brec)
+        let fname = raw_base_manifest
+            .manifest
+            .expected_archive_filename_for_bundle(entry.bundle_id as usize);
+        ("raw_base_package", brec, fname)
     };
 
     let (table_path, table_enc) = read_archive_baseline(
@@ -128,6 +138,7 @@ pub(super) fn patch_gameplay_and_vstrings(
         data_dir,
         prior_receipt,
         table_pkg_name,
+        table_filename.as_deref(),
         table_bundle.file_size,
         table_bundle.crc32,
     )?;
