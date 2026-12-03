@@ -210,6 +210,9 @@ pub struct AppState {
     pub install_status: InstallStatus,
     pub summary: Option<Result<Box<InstallSummary>, String>>,
     pub health: Option<Result<Box<HealthSnapshot>, String>>,
+    /// Game update detected since the installed patch, waiting for the user to acknowledge it.
+    pub build_notice: Option<BuildDrift>,
+    acknowledged_drift: Option<BuildDrift>,
     status_pending: bool,
     refreshing_status: bool,
     pub data_zip: String,
@@ -305,6 +308,8 @@ impl AppState {
             install_status,
             summary: None,
             health: None,
+            build_notice: None,
+            acknowledged_drift: None,
             status_pending: valid_game_dir,
             refreshing_status: false,
             data_zip,
@@ -349,6 +354,7 @@ impl AppState {
     pub fn refresh_valid_game_dir(&mut self) {
         self.summary = None;
         self.health = None;
+        self.build_notice = None;
         self.refresh_install_status();
         self.status_pending = self.valid_game_dir;
     }
@@ -391,6 +397,25 @@ impl AppState {
             .map(|s| &s.build_drift)
             .or_else(|| self.health_snapshot().map(|s| &s.report.build_drift));
         matches!(drift, Some(BuildDrift::GameUpdated { .. }))
+    }
+
+    /// Raise the update notice once per distinct drift, and drop it when the drift resolves.
+    fn update_build_notice(&mut self) {
+        match self.inspection().map(|s| &s.build_drift) {
+            Some(drift @ BuildDrift::GameUpdated { .. }) => {
+                if self.acknowledged_drift.as_ref() != Some(drift) {
+                    self.build_notice = Some(drift.clone());
+                }
+            }
+            Some(_) => self.build_notice = None,
+            None => {}
+        }
+    }
+
+    pub fn dismiss_build_notice(&mut self) {
+        if let Some(drift) = self.build_notice.take() {
+            self.acknowledged_drift = Some(drift);
+        }
     }
 
     pub fn assembly_sha(&self) -> Option<&str> {
@@ -690,6 +715,7 @@ impl AppState {
                     }
                     self.summary = Some(result);
                     self.refresh_install_status();
+                    self.update_build_notice();
                 }
                 WorkerMsg::StatusDone => {
                     self.refreshing_status = false;
@@ -1128,6 +1154,59 @@ mod tests {
         assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Check);
         assert!(!state.can_diagnose(DiagnosticAction::Purge));
         assert!(!state.can_diagnose(DiagnosticAction::Retire));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn game_update_notice_shows_once_per_drift_and_clears_when_resolved() {
+        use ap_core::engine::{PackageVersionDrift, PatchEngine};
+        let dir = std::env::temp_dir().join(format!("ap-gui-notice-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("AzurPromiliaJP_Data")).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub").unwrap();
+        let engine = PatchEngine::new(&dir, default_state_dir(&dir));
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        let tx = state.sender();
+        let publish = |state: &mut AppState, drift: BuildDrift| {
+            let mut status = engine.inspect_status().unwrap();
+            status.build_drift = drift;
+            assert!(state.begin_status_refresh());
+            tx.send(WorkerMsg::Status(Ok(Box::new(InstallSummary {
+                status,
+                backups: Ok((0, 0)),
+            }))))
+            .unwrap();
+            drop(DoneGuard::status(tx.clone(), NoopRepaint));
+            state.drain_messages();
+            state.status_pending = true;
+        };
+        let update = |package: &str| BuildDrift::GameUpdated {
+            assembly_changed: false,
+            changed_packages: vec![PackageVersionDrift {
+                package: package.into(),
+                receipt_version: "3299062".into(),
+                current_version: "3330236".into(),
+            }],
+        };
+
+        publish(&mut state, BuildDrift::Aligned);
+        assert!(state.build_notice.is_none());
+
+        publish(&mut state, update("default_package"));
+        assert_eq!(state.build_notice, Some(update("default_package")));
+        state.dismiss_build_notice();
+        assert!(state.build_notice.is_none());
+
+        publish(&mut state, update("default_package"));
+        assert!(state.build_notice.is_none(), "same drift must not reappear");
+
+        publish(&mut state, update("static_package"));
+        assert_eq!(state.build_notice, Some(update("static_package")));
+
+        publish(&mut state, BuildDrift::Stock);
+        assert!(
+            state.build_notice.is_none(),
+            "retired receipt clears notice"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -5,6 +5,7 @@ use crate::worker;
 use ap_core::catalog::KNOWN_MOD_FEATURES;
 use ap_core::settings::detect_game_dir;
 use ap_core::sources::KNOWN_TRANSLATION_SOURCES;
+pub use diagnostics::render_build_notice;
 use eframe::egui::{self, Align, FontId, Layout, Margin, RichText, Ui, Vec2};
 
 pub fn render_top_bar(state: &mut AppState, ctx: &egui::Context) {

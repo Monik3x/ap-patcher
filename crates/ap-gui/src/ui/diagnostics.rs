@@ -1,4 +1,4 @@
-use crate::state::{AppState, DiagnosticAction, InstallStatus};
+use crate::state::{AppState, DiagnosticAction, InstallStatus, Tab};
 use crate::theme::{self, palette, Tone};
 use crate::worker;
 use ap_core::engine::BuildDrift;
@@ -469,5 +469,93 @@ fn repair_actions(state: &mut AppState, ctx: &egui::Context, ui: &mut Ui) {
             }
             _ => {}
         }
+    }
+}
+
+fn build_change_lines(drift: &BuildDrift) -> Vec<String> {
+    let BuildDrift::GameUpdated {
+        assembly_changed,
+        changed_packages,
+    } = drift
+    else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = changed_packages
+        .iter()
+        .map(|p| {
+            format!(
+                "{}  {} → {}",
+                p.package.trim_end_matches("_package"),
+                p.receipt_version,
+                p.current_version
+            )
+        })
+        .collect();
+    if *assembly_changed {
+        lines.push("GameAssembly.dll changed".into());
+    }
+    lines
+}
+
+/// Modal shown when a status refresh finds the game was updated after the installed patch.
+pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
+    let Some(drift) = &state.build_notice else {
+        return;
+    };
+    let changes = build_change_lines(drift);
+    let frame = egui::Frame::new()
+        .fill(palette::SURFACE)
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(22));
+    let mut open_diagnostics = false;
+    let mut dismiss = false;
+    let response = egui::Modal::new(egui::Id::new("build_notice"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            theme::status_badge(ui, "Game updated", Tone::Warning);
+            ui.add_space(8.0);
+            ui.label(theme::semibold_text(
+                "The game was updated after it was patched",
+                17.0,
+                palette::TEXT,
+            ));
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "The updater can carry patched files into the new build, so text, UI, or \
+                     downloads may break until the patch is retired and applied again.",
+                )
+                .color(palette::TEXT_SECONDARY),
+            );
+            if !changes.is_empty() {
+                ui.add_space(10.0);
+                for line in &changes {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .monospace()
+                            .color(palette::TEXT_MUTED),
+                    );
+                }
+            }
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(
+                    "Open Diagnostics and choose Retire Stale Receipt, then apply the patch again.",
+                )
+                .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                open_diagnostics = theme::primary_button(ui, true, "Open Diagnostics").clicked();
+                dismiss = theme::quiet_button(ui, true, "Later").clicked();
+            });
+        });
+    if open_diagnostics {
+        state.tab = Tab::Diagnostics;
+    }
+    if open_diagnostics || dismiss || response.should_close() {
+        state.dismiss_build_notice();
     }
 }
