@@ -1,9 +1,10 @@
 # Build artifacts
 /target/
 
-# Local reverse-engineering inputs, upstream clone, derived dumps, docs, and RE scripts
+# Local reverse-engineering inputs, upstream clone, derived dumps, local-only notes, and RE scripts
 /.local-re/
-/docs/
+/docs/formats.md
+/docs/provenance.md
 /tools/re/
 
 # Runtime patcher state and temporary staging files

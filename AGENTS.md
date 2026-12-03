@@ -5,7 +5,9 @@ Clean-room Rust multi-language patcher and mod manager for Azur Promilia (JP PC)
 ## Key docs and entry points
 
 - `CODING_STANDARDS.md`: project invariants, module boundaries, testing rules, and commit hygiene. Read before editing or reviewing.
-- `docs/formats.md` and `docs/provenance.md` (local-only, gitignored): binary format specs, crypto, launcher `manifest.json` rules, and local verification ledger when present on disk.
+- `docs/file-formats.md` and `docs/verification.md`: public format specs and verification status.
+- `docs/formats.md` and `docs/provenance.md` (local-only, gitignored): the same with native addresses, upstream artifact hashes, and the detailed verification ledger, when present on disk.
+- `CHANGELOG.md` and `.github/workflows/`: CI runs `tools/check.py`; a `v<version>` tag publishes a Windows release.
 - `python tools/check.py`: canonical verification gate (`fmt`, `clippy -D warnings`, locked workspace tests, and the ignored real data-pack test when local inputs exist).
 - `python tools/verify_client.py`: isolated real-client E2E verifier; `--upstream-state` is optional, and `--full` covers text, UI layouts, graphics, all optional mods, `--mob-distance`, `--async-shaders`, and `manifest.json` size diffs.
 - `ap-patch inspect {bundle,lrgb,manifest-diff,targets}`: inspect UnityFS TypeTrees/objects, `LRGB1001` headers, `manifest.json` sizes, and clean-install staging targets.

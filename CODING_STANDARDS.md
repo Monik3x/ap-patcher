@@ -8,7 +8,8 @@ Applies to all implementation, refactoring, and review work in `ap-patcher`.
 - **Shipped-only `StreamingAssets` relocation.** Only overflowing artwork bundles may relocate out of `StreamingAssets/.res/<pkg>/` into `AzurPromiliaJP_Data/.res/<pkg>/BundleFiles/` and `.res/<pkg>/ManifestFiles/`, leaving `StreamingAssets/` untouched. Keep relocation tests covering a shipped-only layout without pre-existing cache manifests under `.res/<pkg>/ManifestFiles/`.
 - **WAL and backup before mutation plus readback checks.** Acquire the OS-owned `.ap-patcher.lock`, verify reused `<sha>.bak` files by SHA-256 before writing, and persist `gameplay-transaction.json` (including `boot.config` and PlayerPrefs TAA backups) before modifying any target file or registry value. Verify readback on patched tables and caches, and keep the receipt or journal until both file and settings restoration succeed.
 - **Panic-safe workers and sticky close handling in `ap-gui`.** Keep worker, picker, pack-cache, and close transitions in the plain `AppState` struct (`crates/ap-gui/src/state.rs`), outside `eframe::App::update`. Every worker thread holds `DoneGuard` or `PickerGuard` so unwinds clear busy or picker state and log the failure. Once close is requested, `closing` stays sticky, close-during-busy cancels until `Done`, and `PickerCanceled` never clears an active `busy` task.
-- **Keep local format and provenance notes aligned when present.** If local-only `docs/formats.md` or `docs/provenance.md` exist on disk, update them alongside binary, mod, or verification changes. Keep `/docs/` and `/tools/re/` out of git.
+- **Keep format and verification docs aligned.** Update the public `docs/file-formats.md` and `docs/verification.md` alongside binary, mod, or verification changes, and the local-only `docs/formats.md` and `docs/provenance.md` when they exist on disk. Public docs never carry native addresses, decompilation references, or local paths. Keep the local-only docs and `/tools/re/` out of git.
+- **Bump a source pin only after verifying it.** A `pinned_commit` in `sources/pack.rs` changes what every user syncs. Move it only after syncing the new commit and applying it to an isolated client, and record the result in `docs/verification.md`.
 
 ## Module boundaries
 
@@ -23,6 +24,10 @@ Keep domain logic separated by responsibility instead of regrowing monolithic fi
 
 - Run `python tools/check.py` before committing. It runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and the ignored `real_data_pack` test when `.local-re/inputs/english-data.zip` exists.
 - Test contracts at their owner boundary: binary invariants in `ap-core`, headless state transitions in `crates/ap-gui/src/state.rs`, CLI inspection helpers in `crates/ap-cli/src/inspect.rs`, and real-client flows via `tools/verify_client.py --full` against an isolated fixture with a `--release` binary.
+
+## Releases
+
+- Bump `[workspace.package] version` in `Cargo.toml`, add a matching `## [<version>]` section to `CHANGELOG.md`, and push a `v<version>` tag. `.github/workflows/release.yml` refuses a tag that doesn't match the workspace version or has no changelog section.
 
 ## Commit and working-tree hygiene
 

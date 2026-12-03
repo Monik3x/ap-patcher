@@ -1,0 +1,36 @@
+# Verification status
+
+What has been tested, how, and what hasn't been tested yet. Real-client runs use an isolated copy of the game, never the live install, and assert that live files are unchanged afterwards. See [file-formats.md](file-formats.md) for the formats themselves.
+
+## How to verify
+
+- `python tools/check.py`: formatting, `clippy -D warnings`, locked workspace tests, and the real data-pack test when `.local-re/inputs/english-data.zip` exists. CI runs it on every push to `main`.
+- `ap-patch self-test`: a synthetic apply, multi-mod reapply, crash after receipt, recovery, and byte-exact restore. Needs no game files.
+- `python tools/verify_client.py --full`: apply, reapply, and restore against an isolated copy of a real client, including all optional mods, `--mob-distance`, `--async-shaders`, and launcher `manifest.json` size checks. Use a `--release` build.
+- `ap-patch inspect manifest-diff --fail-on-diff`: compares on-disk sizes with the launcher's `manifest.json`.
+
+## Status
+
+| Area | How it was checked | Status |
+| --- | --- | --- |
+| SpookyHashV2, gameplay context key, UnityCN cipher | Independent pinned test vectors | Verified |
+| Lani27 `english-data.zip`, `channel.json`, `languages.json` (72,190 entries, 89 graphics, 28 optional mods, 25 news) | Real data-pack test and `ap-patch verify-data` | Verified |
+| Live JP news splicing | `ap-patch verify-news --limit 5` | Verified |
+| Apply, multi-mod reapply, crash recovery, byte-exact restore | `ap-patch self-test` and `test_full_synthetic_e2e_roundtrip` | Verified (synthetic) |
+| Game update `3299062` → `3330236` while patched | Synthetic cache fixture: drift detection, download promotion, CRC32-checked repair from backups, optional purge, legacy receipt cleanup | Verified (synthetic) |
+| JP PC client `1.0.2`, package `3299062` | Default apply (text, 1,317 UI layout fields, 88 graphics, 38 files) and all six optional mods with `--mob-distance 120` and `--async-shaders` (43 files): byte-identical reapply, byte-exact restore, zero `manifest.json` size differences across 40,299 files, and startup through YooAsset verification to login | Verified |
+| JP PC client `1.0.2`, package `3330236` | Clean apply (164,125 gameplay rows, 3,135 StaticText, 1,572 UI layout fields, 88 graphics), all six optional mods, reapply, and restore. `inspect health` reported healthy after apply and stock after restore, with all 40,299 launcher sizes matching at every step | Verified |
+| Languages: Lani27 `en`, `es`, `fr`, `id`, `pt-BR` | Apply, language switches, and byte-exact restore on an isolated client | Verified |
+| Community sources: `kibotl` `en`/`ru`, `ph1-st` `en`, `kowa-lski` `en`, `ruza-lang` `en`/`id` | Offline parser tests, plus live sync and isolated-client apply, exact sizes, and restore for all eight combinations on 2026-12-02 | Verified |
+| Pinned source commits shipped in 0.8.0 | Every pinned source and language syncs and compiles | Compiles; not yet applied to a client |
+| Official launcher size check | `inspect manifest-diff` and `verify_client.py --full` | Verified |
+| Desktop GUI state machine | Headless tests: picker cancel, pack cache invalidation, sticky close, worker panic, source selection, drift refresh, update notice, diagnostics state | Verified (headless) |
+| Desktop GUI against a real client | Lani27 English applied to a real install through the GUI. Diagnostics checked on a restored isolated client | Verified for Lani27 English |
+
+## Not yet verified on a real client
+
+- `--disable-taa`: writing PlayerPrefs to the live registry.
+- `--news`: writing the live `HTTPCache`.
+- `--full-text`: needs the external HybridCLR helper, which this project doesn't ship.
+- Repair actions run from the GUI against a real damaged install.
+- Thai and Korean packs, which need embedded SDF fonts. The pack format is rejected as unsupported.
