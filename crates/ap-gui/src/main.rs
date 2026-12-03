@@ -37,6 +37,7 @@ impl eframe::App for PatcherApp {
         ui::render_top_bar(&mut self.state, ctx);
         ui::render_log_panel(&mut self.state, ctx);
         ui::render_central_panel(&mut self.state, ctx);
+        worker::refresh_status_if_needed(&mut self.state, ctx);
     }
 }
 

@@ -1,10 +1,15 @@
-use crate::state::{send_msg, AppState, DoneGuard, PathField, PickerGuard, WorkerMsg};
+use crate::state::{
+    send_msg, AppState, DiagnosticAction, DoneGuard, HealthSnapshot, InstallSummary, PathField,
+    PickerGuard, WorkerMsg,
+};
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::{
     download_data_pack, fetch_channel, load_data_pack_file, LoadedDataPack, DEFAULT_CHANNEL_URL,
 };
 use ap_core::engine::PatchEngine;
+use ap_core::health::ArchiveIssueKind;
 use ap_core::news::verify_live_news;
+use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
 use ap_core::sources::{load_overlay_file, sync_source_with_progress, TranslationSourceId};
 use eframe::egui;
@@ -294,7 +299,7 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
     let existing_pack = state.loaded_pack.clone();
     let opts = state.current_options();
 
-    if !state.begin_task("Applying Patch", "Preparing patch session...") {
+    if !state.begin_install_task("Applying Patch", "Preparing patch session...") {
         return;
     }
     let tx = state.sender();
@@ -382,7 +387,18 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
                 },
             );
         }) {
-            Ok(rep) => send_msg(
+            Ok(rep) => {
+                if rep.ui_layout_objects_skipped > 0 || rep.ui_layout_assets_missing > 0 {
+                    send_msg(
+                        &tx,
+                        &ctx,
+                        WorkerMsg::Log(format!(
+                            "UI layouts: {} objects skipped, {} assets missing.",
+                            rep.ui_layout_objects_skipped, rep.ui_layout_assets_missing
+                        )),
+                    );
+                }
+                send_msg(
                 &tx,
                 &ctx,
                 WorkerMsg::Log(format!(
@@ -401,7 +417,8 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
                     rep.taa_disabled,
                     rep.files_committed
                 )),
-            ),
+            )
+            }
             Err(e) => send_msg(&tx, &ctx, WorkerMsg::Log(format!("Apply failed: {e}"))),
         }
     });
@@ -409,7 +426,7 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
 
 pub fn start_restore(state: &mut AppState, ctx: &egui::Context) {
     let game = PathBuf::from(state.game_dir.trim());
-    if !state.begin_task(
+    if !state.begin_install_task(
         "Restoring Japanese",
         "Restoring original Japanese game files...",
     ) {
@@ -432,12 +449,170 @@ pub fn start_restore(state: &mut AppState, ctx: &egui::Context) {
     });
 }
 
+fn backup_totals(state_dir: &Path) -> std::io::Result<(usize, u64)> {
+    let mut count = 0;
+    let mut bytes = 0;
+    for subdir in ["originals", "repair-backups"] {
+        let entries = match fs::read_dir(state_dir.join(subdir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "bak")
+                && entry.file_type()?.is_file()
+            {
+                count += 1;
+                bytes += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok((count, bytes))
+}
+
+pub fn refresh_status_if_needed(state: &mut AppState, ctx: &egui::Context) {
+    if !state.begin_status_refresh() {
+        return;
+    }
+    let game = PathBuf::from(state.game_dir.trim());
+    let (tx, ctx) = (state.sender(), ctx.clone());
+    thread::spawn(move || {
+        let _done = DoneGuard::status(tx.clone(), ctx.clone());
+        let engine = PatchEngine::new(&game, default_state_dir(&game));
+        let summary = engine
+            .inspect_status()
+            .map(|status| {
+                Box::new(InstallSummary {
+                    status,
+                    backups: backup_totals(&engine.state_dir).map_err(|e| e.to_string()),
+                })
+            })
+            .map_err(|e| e.to_string());
+        send_msg(&tx, &ctx, WorkerMsg::Status(summary));
+    });
+}
+
+fn inspect_health(engine: &PatchEngine) -> Result<Box<HealthSnapshot>, String> {
+    let report = engine
+        .inspect_health(Default::default())
+        .map_err(|e| e.to_string())?;
+    let needs_plan = report.packages.iter().any(|p| {
+        !p.active_manifest_is_receipt_patched
+            && p.issues.iter().any(|i| {
+                i.proven_target
+                    && !i.healable_from_backups
+                    && matches!(
+                        i.kind,
+                        ArchiveIssueKind::CacheCrcMismatch | ArchiveIssueKind::CacheSizeMismatch
+                    )
+            })
+    });
+    let purge_plan =
+        if needs_plan && !report.interrupted_transaction && !report.repair_journal_present {
+            engine
+                .repair_cache(CacheRepairOptions {
+                    dry_run: true,
+                    purge_unhealable: true,
+                    retire_stale_receipt: false,
+                })
+                .map(|r| r.purged.into_iter().map(|f| f.relative_path).collect())
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(Vec::new())
+        };
+    Ok(Box::new(HealthSnapshot { report, purge_plan }))
+}
+
+pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: DiagnosticAction) {
+    if !state.can_diagnose(action) {
+        return;
+    }
+    if action == DiagnosticAction::Recover {
+        start_recover(state, ctx);
+        return;
+    }
+    let title = match action {
+        DiagnosticAction::Check => "Checking installation",
+        DiagnosticAction::Heal => "Healing dirty packs",
+        DiagnosticAction::Purge => "Purging broken cache packs",
+        DiagnosticAction::Retire => "Retiring stale receipt",
+        DiagnosticAction::Recover => unreachable!(),
+    };
+    let reviewed = if action == DiagnosticAction::Purge {
+        state
+            .health_snapshot()
+            .and_then(|s| s.purge_plan.as_ref().ok())
+            .cloned()
+    } else {
+        None
+    };
+    let game = PathBuf::from(state.game_dir.trim());
+    let started = if action == DiagnosticAction::Check {
+        state.begin_health_check()
+    } else {
+        state.begin_install_task(title, "Verifying files and backups…")
+    };
+    if !started {
+        return;
+    }
+    let (tx, ctx) = (state.sender(), ctx.clone());
+    thread::spawn(move || {
+        let _done = DoneGuard::new(tx.clone(), ctx.clone());
+        let engine = PatchEngine::new(&game, default_state_dir(&game));
+        if action != DiagnosticAction::Check {
+            let result = if action == DiagnosticAction::Purge {
+                engine.purge_reviewed_cache(reviewed.as_deref().unwrap_or_default())
+            } else {
+                engine.repair_cache(CacheRepairOptions {
+                    retire_stale_receipt: action == DiagnosticAction::Retire,
+                    ..Default::default()
+                })
+            };
+            match result {
+                Ok(r) => {
+                    let mut lines = vec![format!(
+                        "Cache repair: {} healed, {} purged, {} skipped.",
+                        r.healed.len(),
+                        r.purged.len(),
+                        r.skipped.len()
+                    )];
+                    for f in r.skipped {
+                        lines.push(format!("{}: {}", f.relative_path, f.reason));
+                    }
+                    if r.receipt_cleanup.attempted {
+                        lines.push(format!(
+                            "Receipt retired: {}. Restored {} files.",
+                            r.receipt_cleanup.retired, r.receipt_cleanup.files_restored
+                        ));
+                        lines.extend(r.receipt_cleanup.unresolved);
+                    }
+                    send_msg(&tx, &ctx, WorkerMsg::Log(lines.join("\n")));
+                }
+                Err(e) => {
+                    send_msg(&tx, &ctx, WorkerMsg::Log(format!("{title} failed: {e}")));
+                    return;
+                }
+            }
+        }
+        let result = inspect_health(&engine);
+        let line = match &result {
+            Ok(s) => format!("Health check: {:?}.", s.report.overall),
+            Err(e) => format!("Health check failed: {e}"),
+        };
+        send_msg(&tx, &ctx, WorkerMsg::Log(line));
+        send_msg(&tx, &ctx, WorkerMsg::Health(result));
+    });
+}
+
 pub fn start_recover(state: &mut AppState, ctx: &egui::Context) {
     let game = PathBuf::from(state.game_dir.trim());
-    if !state.begin_task(
-        "Recovering Patch",
-        "Rolling back interrupted WAL transaction...",
-    ) {
+    if !state.can_diagnose(DiagnosticAction::Recover)
+        || !state.begin_install_task(
+            "Recovering Patch",
+            "Rolling back the interrupted transaction...",
+        )
+    {
         return;
     }
     let tx = state.sender();
@@ -450,7 +625,9 @@ pub fn start_recover(state: &mut AppState, ctx: &egui::Context) {
             Ok(n) => send_msg(
                 &tx,
                 &ctx,
-                WorkerMsg::Log(format!("Recovered {n} file(s) from WAL journal.")),
+                WorkerMsg::Log(format!(
+                    "Recovered {n} file(s) from the transaction journal."
+                )),
             ),
             Err(e) => send_msg(&tx, &ctx, WorkerMsg::Log(format!("Recovery failed: {e}"))),
         }

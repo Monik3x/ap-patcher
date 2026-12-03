@@ -1,3 +1,4 @@
+mod diagnostics;
 use crate::state::{AppState, InstallStatus, PathField, Tab};
 use crate::theme::{self, palette, Tone};
 use crate::worker;
@@ -37,12 +38,7 @@ pub fn render_top_bar(state: &mut AppState, ctx: &egui::Context) {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (label, tone) = match state.install_status {
-                        InstallStatus::Invalid => ("Game Folder Needed", Tone::Warning),
-                        InstallStatus::Stock => ("Stock JP (Unpatched)", Tone::Neutral),
-                        InstallStatus::Patched => ("Patched", Tone::Success),
-                        InstallStatus::Interrupted => ("Recovery Needed", Tone::Error),
-                    };
+                    let (label, tone) = diagnostics::status_badge(state.install_status);
                     theme::status_badge(ui, label, tone);
                 });
             });
@@ -180,13 +176,17 @@ pub fn render_central_panel(state: &mut AppState, ctx: &egui::Context) {
         .inner_margin(Margin::symmetric(22, 14));
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        if state.tab == Tab::Diagnostics {
+            diagnostics::render(state, ctx, ui);
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("main_content_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| match state.tab {
                 Tab::Translation => render_translation_tab(state, ctx, ui, busy, valid_game),
                 Tab::Mods => render_mods_tab(state, ui, busy),
-                Tab::Diagnostics => render_diagnostics_tab(state, ctx, ui, busy),
+                Tab::Diagnostics => unreachable!(),
             });
     });
 }
@@ -288,7 +288,11 @@ fn render_translation_action_bar(
                         }
                     } else {
                         let can_apply = !busy && valid_game && state.can_apply_overlay();
-                        let apply_label = if state.install_status == InstallStatus::Patched {
+                        let has_receipt = state.install_status == InstallStatus::Patched
+                            || state
+                                .inspection()
+                                .is_some_and(|s| s.installed_receipt.is_some());
+                        let apply_label = if has_receipt {
                             "Reapply Patch"
                         } else {
                             "Apply Patch"
@@ -304,7 +308,7 @@ fn render_translation_action_bar(
                             });
                         }
 
-                        let can_restore = !busy && state.install_status == InstallStatus::Patched;
+                        let can_restore = !busy && has_receipt;
                         let restore_resp =
                             theme::secondary_action_button(ui, can_restore, "Restore Japanese");
                         if restore_resp.clicked() {
@@ -706,106 +710,6 @@ fn render_mods_tab(state: &mut AppState, ui: &mut Ui, busy: bool) {
                     state.mob_distance_enabled,
                     egui::Slider::new(&mut state.mob_distance_delta, 0..=250).prefix("+"),
                 );
-            });
-        });
-    });
-}
-
-fn render_diagnostics_tab(state: &mut AppState, ctx: &egui::Context, ui: &mut Ui, busy: bool) {
-    ui.spacing_mut().item_spacing.y = 16.0;
-
-    // 1. Recovery & Maintenance
-    theme::section(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.horizontal(|ui| {
-            theme::section_eyebrow(ui, "WAL Transaction Recovery");
-            let (label, tone) = match state.install_status {
-                InstallStatus::Interrupted => ("Journal Detected", Tone::Error),
-                InstallStatus::Patched => ("Clean Receipt", Tone::Success),
-                InstallStatus::Stock => ("Clean Stock", Tone::Neutral),
-                InstallStatus::Invalid => ("No Game Folder", Tone::Warning),
-            };
-            theme::status_badge(ui, label, tone);
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(
-                    "Rolls back an interrupted patch journal and restores backed-up files and settings.",
-                )
-                .size(13.0)
-                .color(palette::TEXT_MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_recover = !busy && state.valid_game_dir;
-                let resp = if state.install_status == InstallStatus::Interrupted {
-                    theme::primary_button(ui, can_recover, "Recover Interrupted Patch")
-                } else {
-                    theme::secondary_action_button(ui, can_recover, "Recover Interrupted Patch")
-                };
-                if resp.clicked() {
-                    worker::start_recover(state, ctx);
-                }
-            });
-        });
-    });
-
-    theme::divider(ui);
-
-    // 2. Verification & Self-Test
-    theme::section(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 12.0;
-        theme::section_eyebrow(ui, "Verification & Self-Test");
-
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::semibold_text(
-                    "Synthetic End-to-End Self-Test",
-                    13.5,
-                    palette::TEXT,
-                ));
-                ui.label(
-                    RichText::new(
-                        "Runs an isolated apply, byte-exact restore, and WAL recovery check in temp storage.",
-                    )
-                    .size(12.5)
-                    .color(palette::TEXT_MUTED),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_action_button(ui, !busy, "Run Self-Test").clicked() {
-                    worker::start_self_test(state, ctx);
-                }
-            });
-        });
-
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::semibold_text(
-                    "Verify Live JP News",
-                    13.5,
-                    palette::TEXT,
-                ));
-                ui.label(
-                    RichText::new(
-                        "Checks the first 5 public JP announcements against the loaded data pack.",
-                    )
-                    .size(12.5)
-                    .color(palette::TEXT_MUTED),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_verify = !busy && state.loaded_pack.is_some();
-                let resp = theme::secondary_action_button(ui, can_verify, "Verify News");
-                if resp.clicked() {
-                    worker::start_verify_news(state, ctx);
-                } else if !can_verify && !busy {
-                    resp.on_disabled_hover_text(
-                        "Load or sync english-data.zip first to verify live announcements.",
-                    );
-                }
             });
         });
     });

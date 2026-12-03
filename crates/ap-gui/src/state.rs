@@ -1,9 +1,10 @@
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::LoadedDataPack;
-use ap_core::engine::PatchOptions;
+use ap_core::engine::{BuildDrift, InstallStatus as CoreStatus, PatchOptions};
+use ap_core::health::{InstallHealthReport, OverallHealth};
 use ap_core::settings::{detect_game_dir, is_valid_game_dir};
 use ap_core::sources::{default_source_pack_path, TranslationSourceId};
-use ap_core::tx::{RECEIPT_FILENAME, TRANSACTION_FILENAME};
+use ap_core::tx::{RECEIPT_FILENAME, REPAIR_JOURNAL_FILENAME, TRANSACTION_FILENAME};
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,28 @@ pub enum InstallStatus {
     Invalid,
     Stock,
     Patched,
+    GameUpdated,
+    RepairNeeded,
     Interrupted,
+}
+
+pub struct InstallSummary {
+    pub status: CoreStatus,
+    pub backups: Result<(usize, u64), String>,
+}
+
+pub struct HealthSnapshot {
+    pub report: InstallHealthReport,
+    pub purge_plan: Result<Vec<String>, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticAction {
+    Check,
+    Recover,
+    Heal,
+    Purge,
+    Retire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +73,9 @@ pub enum OverlaySelection {
 }
 
 pub enum WorkerMsg {
+    Status(Result<Box<InstallSummary>, String>),
+    StatusDone,
+    Health(Result<Box<HealthSnapshot>, String>),
     Progress {
         fraction: Option<f32>,
         detail: String,
@@ -105,11 +130,24 @@ pub fn send_msg<R: RepaintSink>(tx: &Sender<WorkerMsg>, sink: &R, msg: WorkerMsg
 pub struct DoneGuard<R: RepaintSink> {
     tx: Sender<WorkerMsg>,
     sink: R,
+    status_only: bool,
 }
 
 impl<R: RepaintSink> DoneGuard<R> {
     pub fn new(tx: Sender<WorkerMsg>, sink: R) -> Self {
-        Self { tx, sink }
+        Self {
+            tx,
+            sink,
+            status_only: false,
+        }
+    }
+
+    pub fn status(tx: Sender<WorkerMsg>, sink: R) -> Self {
+        Self {
+            tx,
+            sink,
+            status_only: true,
+        }
     }
 }
 
@@ -121,8 +159,23 @@ impl<R: RepaintSink> Drop for DoneGuard<R> {
                 &self.sink,
                 WorkerMsg::Log("Background operation panicked unexpectedly.".into()),
             );
+            if self.status_only {
+                send_msg(
+                    &self.tx,
+                    &self.sink,
+                    WorkerMsg::Status(Err("Status inspection was interrupted.".into())),
+                );
+            }
         }
-        send_msg(&self.tx, &self.sink, WorkerMsg::Done);
+        send_msg(
+            &self.tx,
+            &self.sink,
+            if self.status_only {
+                WorkerMsg::StatusDone
+            } else {
+                WorkerMsg::Done
+            },
+        );
     }
 }
 
@@ -155,6 +208,10 @@ pub struct AppState {
     pub game_dir: String,
     pub valid_game_dir: bool,
     pub install_status: InstallStatus,
+    pub summary: Option<Result<Box<InstallSummary>, String>>,
+    pub health: Option<Result<Box<HealthSnapshot>, String>>,
+    status_pending: bool,
+    refreshing_status: bool,
     pub data_zip: String,
     pub selected_source: TranslationSourceId,
     pub selected_language: String,
@@ -225,7 +282,9 @@ fn detect_install_status(game_dir: &str) -> (bool, InstallStatus) {
         return (false, InstallStatus::Invalid);
     }
     let state_dir = default_state_dir(root);
-    let status = if state_dir.join(TRANSACTION_FILENAME).is_file() {
+    let status = if state_dir.join(TRANSACTION_FILENAME).is_file()
+        || state_dir.join(REPAIR_JOURNAL_FILENAME).is_file()
+    {
         InstallStatus::Interrupted
     } else if state_dir.join(RECEIPT_FILENAME).is_file() {
         InstallStatus::Patched
@@ -244,6 +303,10 @@ impl AppState {
             game_dir,
             valid_game_dir,
             install_status,
+            summary: None,
+            health: None,
+            status_pending: valid_game_dir,
+            refreshing_status: false,
             data_zip,
             selected_source: TranslationSourceId::Lani27,
             selected_language: "en".into(),
@@ -284,9 +347,130 @@ impl AppState {
     }
 
     pub fn refresh_valid_game_dir(&mut self) {
+        self.summary = None;
+        self.health = None;
+        self.refresh_install_status();
+        self.status_pending = self.valid_game_dir;
+    }
+
+    fn refresh_install_status(&mut self) {
         let (valid, status) = detect_install_status(&self.game_dir);
         self.valid_game_dir = valid;
-        self.install_status = status;
+        let inspection = self.inspection();
+        let report = self.health_snapshot().map(|s| &s.report);
+        self.install_status = if !valid || status == InstallStatus::Interrupted {
+            status
+        } else if inspection.is_some_and(|s| s.interrupted_transaction || s.repair_journal_present)
+            || report.is_some_and(|r| r.overall == OverallHealth::Interrupted)
+        {
+            InstallStatus::Interrupted
+        } else if self.game_updated() {
+            InstallStatus::GameUpdated
+        } else if self.summary.as_ref().is_some_and(Result::is_err)
+            || self.health.as_ref().is_some_and(Result::is_err)
+            || inspection.is_some_and(|s| !s.manifest_errors.is_empty())
+            || report.is_some_and(|r| r.overall == OverallHealth::AttentionNeeded)
+        {
+            InstallStatus::RepairNeeded
+        } else {
+            status
+        };
+    }
+
+    pub fn inspection(&self) -> Option<&CoreStatus> {
+        Some(&self.summary.as_ref()?.as_ref().ok()?.status)
+    }
+
+    pub fn health_snapshot(&self) -> Option<&HealthSnapshot> {
+        self.health.as_ref()?.as_deref().ok()
+    }
+
+    fn game_updated(&self) -> bool {
+        let drift = self
+            .inspection()
+            .map(|s| &s.build_drift)
+            .or_else(|| self.health_snapshot().map(|s| &s.report.build_drift));
+        matches!(drift, Some(BuildDrift::GameUpdated { .. }))
+    }
+
+    pub fn assembly_sha(&self) -> Option<&str> {
+        self.inspection()
+            .and_then(|s| s.assembly_sha256.as_deref())
+            .or_else(|| self.health_snapshot()?.report.assembly_sha256.as_deref())
+    }
+
+    pub fn profile_match(&self) -> Option<bool> {
+        let pack = self.loaded_pack.as_ref()?;
+        let sha = self.assembly_sha()?;
+        Some(
+            pack.mapping
+                .profiles
+                .iter()
+                .any(|p| p.assembly_sha256 == sha),
+        )
+    }
+
+    pub fn primary_diagnostic_action(&self) -> DiagnosticAction {
+        if self.install_status == InstallStatus::Interrupted {
+            DiagnosticAction::Recover
+        } else if self
+            .health_snapshot()
+            .is_some_and(|s| s.report.total_healable_archives() > 0)
+        {
+            DiagnosticAction::Heal
+        } else {
+            DiagnosticAction::Check
+        }
+    }
+
+    pub fn can_diagnose(&self, action: DiagnosticAction) -> bool {
+        if !self.valid_game_dir || self.actions_blocked() {
+            return false;
+        }
+        let interrupted = self.install_status == InstallStatus::Interrupted;
+        match action {
+            DiagnosticAction::Check => true,
+            DiagnosticAction::Recover => interrupted,
+            DiagnosticAction::Heal => {
+                !interrupted && self.primary_diagnostic_action() == DiagnosticAction::Heal
+            }
+            DiagnosticAction::Purge => {
+                !interrupted
+                    && self
+                        .health_snapshot()
+                        .is_some_and(|s| s.purge_plan.as_ref().is_ok_and(|p| !p.is_empty()))
+            }
+            DiagnosticAction::Retire => !interrupted && self.game_updated(),
+        }
+    }
+
+    pub fn begin_status_refresh(&mut self) -> bool {
+        if !self.status_pending || self.refreshing_status || self.actions_blocked() {
+            return false;
+        }
+        self.status_pending = false;
+        self.refreshing_status = true;
+        true
+    }
+
+    pub fn begin_install_task(&mut self, title: &str, detail: &str) -> bool {
+        if !self.begin_task(title, detail) {
+            return false;
+        }
+        self.health = None;
+        self.summary = None;
+        self.status_pending = true;
+        self.refresh_install_status();
+        true
+    }
+
+    pub fn begin_health_check(&mut self) -> bool {
+        if !self.begin_task("Checking installation", "Verifying files and backups…") {
+            return false;
+        }
+        self.health = None;
+        self.refresh_install_status();
+        true
     }
 
     pub fn base_zip_exists(&self) -> bool {
@@ -472,7 +656,7 @@ impl AppState {
     pub fn handle_close_request(&mut self) -> CloseAction {
         let was_closing = self.closing;
         self.closing = true;
-        if self.is_busy() {
+        if self.is_busy() || self.refreshing_status {
             if !was_closing {
                 self.log("Waiting for the current operation to finish before closing...");
             }
@@ -486,6 +670,35 @@ impl AppState {
         let mut should_close = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                WorkerMsg::Status(result) => {
+                    if self.status_pending || !self.valid_game_dir {
+                        continue;
+                    }
+                    if let Some(previous) = self.health_snapshot() {
+                        if !result.as_ref().is_ok_and(|s| {
+                            let r = &previous.report;
+                            r.assembly_sha256 == s.status.assembly_sha256
+                                && r.build_drift == s.status.build_drift
+                                && r.interrupted_transaction == s.status.interrupted_transaction
+                                && r.repair_journal_present == s.status.repair_journal_present
+                                && r.packages.iter().all(|p| {
+                                    p.active_version.as_ref() == s.status.packages.get(&p.package)
+                                })
+                        }) {
+                            self.health = None;
+                        }
+                    }
+                    self.summary = Some(result);
+                    self.refresh_install_status();
+                }
+                WorkerMsg::StatusDone => {
+                    self.refreshing_status = false;
+                    should_close |= self.closing && !self.is_busy();
+                }
+                WorkerMsg::Health(result) => {
+                    self.health = Some(result);
+                    self.refresh_install_status();
+                }
                 WorkerMsg::Progress { fraction, detail } => {
                     if let Some(task) = &mut self.busy {
                         task.detail = detail;
@@ -541,8 +754,9 @@ impl AppState {
                 }
                 WorkerMsg::Done => {
                     self.busy = None;
-                    self.refresh_valid_game_dir();
-                    if self.closing {
+                    self.refresh_install_status();
+                    self.status_pending = self.valid_game_dir;
+                    if self.closing && !self.refreshing_status {
                         should_close = true;
                     }
                 }
@@ -855,6 +1069,99 @@ mod tests {
     }
 
     #[test]
+    fn repair_actions_require_a_current_scan_or_confirmed_drift() {
+        use ap_core::engine::PatchEngine;
+        use ap_core::health::{ArchiveHealthIssue, ArchiveIssueKind};
+
+        let dir = std::env::temp_dir().join(format!("ap-gui-actions-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("AzurPromiliaJP_Data/.res/default_package")).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub").unwrap();
+        let engine = PatchEngine::new(&dir, default_state_dir(&dir));
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Check);
+        assert!(!state.can_diagnose(DiagnosticAction::Purge));
+        assert!(!state.can_diagnose(DiagnosticAction::Retire));
+        let mut report = engine.inspect_health(Default::default()).unwrap();
+        report.packages[0].issues.push(ArchiveHealthIssue {
+            package: "default_package".into(),
+            pack_index: Some(0),
+            expected_filename: Some("a.r".into()),
+            relative_path: None,
+            kind: ArchiveIssueKind::CacheCrcMismatch,
+            expected_size: 1,
+            expected_crc32: 1,
+            actual_size: Some(1),
+            actual_crc32: Some(0),
+            proven_target: true,
+            shipped_copy_present: false,
+            healable_from_backups: true,
+            dirty_bundle_count: 1,
+            missing_donor_count: 0,
+            detail: None,
+        });
+        let tx = state.sender();
+        let publish = |report| {
+            tx.send(WorkerMsg::Health(Ok(Box::new(HealthSnapshot {
+                report,
+                purge_plan: Ok(vec!["broken.r".into()]),
+            }))))
+            .unwrap()
+        };
+        publish(report.clone());
+        state.drain_messages();
+        assert_eq!(state.install_status, InstallStatus::RepairNeeded);
+        assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Heal);
+        assert!(state.can_diagnose(DiagnosticAction::Heal));
+        assert!(state.can_diagnose(DiagnosticAction::Purge));
+        assert!(!state.can_diagnose(DiagnosticAction::Retire));
+        report.build_drift = BuildDrift::GameUpdated {
+            assembly_changed: true,
+            changed_packages: vec![],
+        };
+        publish(report);
+        state.drain_messages();
+        assert_eq!(state.install_status, InstallStatus::GameUpdated);
+        assert!(state.can_diagnose(DiagnosticAction::Retire));
+        assert!(state.begin_install_task("Repair", "Working"));
+        tx.send(WorkerMsg::Done).unwrap();
+        state.drain_messages();
+        assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Check);
+        assert!(!state.can_diagnose(DiagnosticAction::Purge));
+        assert!(!state.can_diagnose(DiagnosticAction::Retire));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_status_from_previous_folder_cannot_replace_current_results_or_finish_another_task() {
+        let dir = std::env::temp_dir().join(format!("ap-gui-refresh-{}", std::process::id()));
+        for root in [&dir, &dir.join("second")] {
+            std::fs::create_dir_all(root.join("AzurPromiliaJP_Data")).unwrap();
+            std::fs::write(root.join("GameAssembly.dll"), b"stub").unwrap();
+        }
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        assert!(state.begin_status_refresh());
+        assert!(!state.actions_blocked());
+        state.game_dir = dir.join("second").display().to_string();
+        state.refresh_valid_game_dir();
+        let tx = state.sender();
+        tx.send(WorkerMsg::Status(Err("Error from first folder".into())))
+            .unwrap();
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        state.drain_messages();
+        assert!(state.summary.is_none());
+        assert!(state.begin_status_refresh());
+        assert!(state.begin_health_check());
+        assert_eq!(state.handle_close_request(), CloseAction::CancelClose);
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        assert!(!state.drain_messages().should_close);
+        assert!(state.is_busy());
+        drop(DoneGuard::new(tx, NoopRepaint));
+        assert!(state.drain_messages().should_close);
+        assert!(!state.begin_status_refresh());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_install_status_transitions_and_helpers() {
         let dir = std::env::temp_dir().join(format!("ap-gui-status-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -883,6 +1190,14 @@ mod tests {
         std::fs::write(state_dir.join(TRANSACTION_FILENAME), b"{}").unwrap();
         state.refresh_valid_game_dir();
         assert_eq!(state.install_status, InstallStatus::Interrupted);
+
+        std::fs::remove_file(state_dir.join(TRANSACTION_FILENAME)).unwrap();
+        std::fs::write(state_dir.join(REPAIR_JOURNAL_FILENAME), b"{}").unwrap();
+        state.refresh_valid_game_dir();
+        assert_eq!(state.install_status, InstallStatus::Interrupted);
+        assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Recover);
+        assert!(state.can_diagnose(DiagnosticAction::Recover));
+        assert!(!state.can_diagnose(DiagnosticAction::Retire));
 
         state.log("First line");
         state.log("Second line");

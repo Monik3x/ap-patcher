@@ -395,30 +395,40 @@ pub fn panel_edge_stroke(ui: &Ui, top: bool) {
 
 /// Clean borderless inline status indicator (colored dot + label, no enclosing pill outline).
 pub fn status_badge(ui: &mut Ui, label: &str, tone: Tone) {
-    let (_, _, _, dot) = tone.colors();
+    let galley = status_badge_text(ui, label, tone);
+    let desired = Vec2::new(
+        STATUS_TEXT_OFFSET + galley.size().x,
+        galley.size().y.max(22.0),
+    );
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    paint_status_badge(ui, rect, galley, tone);
+}
+
+const STATUS_DOT_SIZE: f32 = 7.0;
+const STATUS_TEXT_OFFSET: f32 = STATUS_DOT_SIZE + 7.0;
+
+fn status_badge_text(ui: &Ui, label: &str, tone: Tone) -> Arc<egui::Galley> {
     let fg = match tone {
         Tone::Neutral => palette::TEXT_MUTED,
-        Tone::Success => palette::TEXT_SECONDARY,
-        Tone::Accent => palette::TEXT_SECONDARY,
+        Tone::Success | Tone::Accent => palette::TEXT_SECONDARY,
         Tone::Warning => palette::WARNING_FG,
         Tone::Error => palette::ERROR_FG,
     };
     let font = FontId::new(12.5, semibold_family());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), fg);
-    let dot_d = 7.0;
-    let gap = 7.0;
-    let desired = Vec2::new(dot_d + gap + galley.size().x, galley.size().y.max(22.0));
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    ui.painter().layout_no_wrap(label.to_string(), font, fg)
+}
+
+fn paint_status_badge(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, tone: Tone) {
+    let (_, _, _, dot) = tone.colors();
     let painter = ui.painter();
-    let dot_center = egui::pos2(rect.left() + dot_d * 0.5, rect.center().y + 0.5);
-    painter.circle_filled(dot_center, dot_d * 0.5, dot);
+    let radius = STATUS_DOT_SIZE * 0.5;
+    let dot_center = egui::pos2(rect.left() + radius, rect.center().y + 0.5);
+    painter.circle_filled(dot_center, radius, dot);
     let text_pos = egui::pos2(
-        rect.left() + dot_d + gap,
+        rect.left() + STATUS_TEXT_OFFSET,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.text(text_pos, egui::Align2::LEFT_TOP, label, font, fg);
+    painter.galley(text_pos, galley, palette::TEXT);
 }
 
 /// Outcome returned by `path_input` for inline text edits, folder browse, and optional clear.
@@ -605,16 +615,53 @@ fn inline_clear_button(ui: &mut Ui, enabled: bool) -> Response {
 
 /// Crisp vector-painted disclosure chevron + label button (never relies on font glyphs).
 pub fn disclosure_toggle(ui: &mut Ui, expanded: bool, label: &str, color: Color32) -> Response {
+    disclosure(ui, expanded, label, color, None)
+}
+
+pub fn disclosure_row(ui: &mut Ui, expanded: bool, label: &str, status: (&str, Tone)) -> Response {
+    disclosure(ui, expanded, label, palette::TEXT, Some(status))
+}
+
+fn disclosure(
+    ui: &mut Ui,
+    expanded: bool,
+    label: &str,
+    color: Color32,
+    status: Option<(&str, Tone)>,
+) -> Response {
     let text_galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::new(12.5, semibold_family()),
         color,
     );
-    let desired = Vec2::new(16.0 + text_galley.size().x + 4.0, 24.0);
+    let desired = if status.is_some() {
+        Vec2::new(ui.available_width(), 36.0)
+    } else {
+        Vec2::new(16.0 + text_galley.size().x + 4.0, 24.0)
+    };
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| {
+        let name = match status {
+            Some((status, _)) => format!("{label}, {status}"),
+            None => label.to_string(),
+        };
+        egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, ui.is_enabled(), name)
+    });
     let fg = if resp.hovered() { palette::TEXT } else { color };
 
     let painter = ui.painter();
+    if let Some((status, tone)) = status {
+        if resp.hovered() {
+            painter.rect_filled(rect, 4, palette::SURFACE);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(rect, 4, (1.0, palette::BORDER_HOVER), StrokeKind::Inside);
+        }
+        let galley = status_badge_text(ui, status, tone);
+        let mut badge = rect.shrink2(Vec2::new(8.0, 0.0));
+        badge.min.x = badge.right() - STATUS_TEXT_OFFSET - galley.size().x;
+        paint_status_badge(ui, badge, galley, tone);
+    }
     let cx = rect.left() + 6.0;
     let cy = rect.center().y;
     let stroke = Stroke::new(1.6_f32, fg);
@@ -844,6 +891,14 @@ pub fn nav_tab(ui: &mut Ui, selected: bool, label: &str, badge: Option<&str>) ->
     let pad_x = 12.0;
     let desired = Vec2::new(galley.size().x + pad_x * 2.0, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
 
     let painter = ui.painter();
     if resp.hovered() && !selected {
