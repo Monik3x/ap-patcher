@@ -80,15 +80,21 @@ pub fn render_log_panel(state: &mut AppState, ctx: &egui::Context) {
             }
 
             if !state.log_expanded {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(state.latest_log_line())
-                            .font(FontId::monospace(12.0))
-                            .color(palette::TEXT_MUTED),
-                    )
-                    .truncate(),
-                );
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        top: 5,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(state.latest_log_line())
+                                    .font(FontId::monospace(12.0))
+                                    .color(palette::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
             } else {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -379,20 +385,18 @@ fn render_translation_tab(
 
         ui.horizontal(|ui| {
             theme::section_eyebrow(ui, "Translation Source");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if state.is_custom_overlay() {
-                    if theme::quiet_button(ui, !busy, "Clear Custom").clicked() {
-                        state.set_custom_overlay_path(String::new());
-                    }
-                    theme::status_badge(ui, "Custom Overlay Active", Tone::Accent);
-                } else {
-                    ui.label(
-                        RichText::new(format!("License: {}", current_desc.license))
-                            .size(12.0)
-                            .color(palette::TEXT_MUTED),
-                    );
+            if state.is_custom_overlay() {
+                if theme::quiet_button(ui, !busy, "Clear Custom").clicked() {
+                    state.set_custom_overlay_path(String::new());
                 }
-            });
+                theme::status_badge(ui, "Custom Overlay Active", Tone::Accent);
+            } else {
+                ui.label(
+                    RichText::new(format!("License: {}", current_desc.license))
+                        .size(12.0)
+                        .color(palette::TEXT_MUTED),
+                );
+            }
         });
 
         let mut next_source = state.selected_source;
@@ -447,56 +451,10 @@ fn render_translation_tab(
 
         ui.add_space(2.0);
 
-        // Pack status & sync row
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if let Some(summary) = &state.pack_summary {
-                    ui.label(
-                        RichText::new(format!(
-                            "Base rev {}  ·  {} entries  ·  {} graphics  ·  {} UI layouts  ·  {} mods",
-                            summary.revision,
-                            summary.total_entries,
-                            summary.graphics_count,
-                            summary.ui_layouts_count,
-                            summary.optional_mods_count,
-                        ))
-                        .size(12.5)
-                        .color(palette::TEXT_SECONDARY),
-                    );
-                } else if state.base_zip_exists() {
-                    ui.label(
-                        RichText::new(format!("Base pack ready: {}", state.data_zip))
-                            .size(12.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Base pack (english-data.zip) not found locally.")
-                            .size(12.5)
-                            .color(palette::WARNING_FG),
-                    );
-                }
-
-                if let Some(ov) = &state.overlay_summary {
-                    ui.label(
-                        RichText::new(format!("Overlay: {ov}"))
-                            .size(12.0)
-                            .color(palette::TEXT_MUTED),
-                    );
-                } else if state.needs_overlay_sync() && state.can_apply_overlay() {
-                    ui.label(
-                        RichText::new(format!(
-                            "Overlay cached: {} [{}]",
-                            state.selected_source, state.selected_language
-                        ))
-                        .size(12.0)
-                        .color(palette::SUCCESS_FG),
-                    );
-                }
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 if state.needs_overlay_sync() {
@@ -522,8 +480,66 @@ fn render_translation_tab(
                 if base_sync_resp.clicked() {
                     worker::start_sync_from_github(state, ctx);
                 }
-            });
-        });
+
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if let Some(summary) = &state.pack_summary {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} entries  ·  {} graphics  ·  {} UI layouts  ·  {} mods",
+                                summary.total_entries,
+                                summary.graphics_count,
+                                summary.ui_layouts_count,
+                                summary.optional_mods_count,
+                            ))
+                            .size(12.5)
+                            .color(palette::TEXT_SECONDARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Base rev {}", summary.revision))
+                                    .size(12.0)
+                                    .color(palette::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    } else {
+                        let status = if state.base_zip_exists() {
+                            RichText::new(format!("Base pack ready: {}", state.data_zip))
+                                .color(palette::TEXT_SECONDARY)
+                        } else {
+                            RichText::new("Base pack (english-data.zip) not found locally.")
+                                .color(palette::WARNING_FG)
+                        };
+                        let label = egui::Label::new(status.size(12.5)).truncate();
+                        if state.overlay_summary.is_some()
+                            || (state.needs_overlay_sync() && state.can_apply_overlay())
+                        {
+                            ui.add(label);
+                        } else {
+                            ui.horizontal(|ui| ui.add(label));
+                        }
+                    }
+
+                    if let Some(ov) = &state.overlay_summary {
+                        ui.label(
+                            RichText::new(format!("Overlay: {ov}"))
+                                .size(12.0)
+                                .color(palette::TEXT_MUTED),
+                        );
+                    } else if state.needs_overlay_sync() && state.can_apply_overlay() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Overlay cached: {} [{}]",
+                                state.selected_source, state.selected_language
+                            ))
+                            .size(12.0)
+                            .color(palette::SUCCESS_FG),
+                        );
+                    }
+                });
+            },
+        );
     });
 
     theme::divider(ui);
@@ -640,6 +656,7 @@ fn render_mods_tab(state: &mut AppState, ui: &mut Ui, busy: bool) {
             ui.add_space(2.0);
             egui::Grid::new("comfort_mods_grid")
                 .num_columns(2)
+                .min_row_height(0.0)
                 .spacing([28.0, 7.0])
                 .show(ui, |ui| {
                     for (idx, (id, label)) in KNOWN_MOD_FEATURES.iter().enumerate() {
@@ -702,15 +719,13 @@ fn render_diagnostics_tab(state: &mut AppState, ctx: &egui::Context, ui: &mut Ui
         ui.spacing_mut().item_spacing.y = 10.0;
         ui.horizontal(|ui| {
             theme::section_eyebrow(ui, "WAL Transaction Recovery");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (label, tone) = match state.install_status {
-                    InstallStatus::Interrupted => ("Journal Detected", Tone::Error),
-                    InstallStatus::Patched => ("Clean Receipt", Tone::Success),
-                    InstallStatus::Stock => ("Clean Stock", Tone::Neutral),
-                    InstallStatus::Invalid => ("No Game Folder", Tone::Warning),
-                };
-                theme::status_badge(ui, label, tone);
-            });
+            let (label, tone) = match state.install_status {
+                InstallStatus::Interrupted => ("Journal Detected", Tone::Error),
+                InstallStatus::Patched => ("Clean Receipt", Tone::Success),
+                InstallStatus::Stock => ("Clean Stock", Tone::Neutral),
+                InstallStatus::Invalid => ("No Game Folder", Tone::Warning),
+            };
+            theme::status_badge(ui, label, tone);
         });
 
         ui.horizontal(|ui| {

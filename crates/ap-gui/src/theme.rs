@@ -256,9 +256,9 @@ fn install_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ]) {
-        fonts
-            .font_data
-            .insert("ui_mono".into(), Arc::new(FontData::from_owned(bytes)));
+        let mut mono = FontData::from_owned(bytes);
+        mono.tweak.y_offset = 1.5;
+        fonts.font_data.insert("ui_mono".into(), Arc::new(mono));
         fonts
             .families
             .entry(FontFamily::Monospace)
