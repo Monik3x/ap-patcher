@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "ap-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ap-core",
  "clap",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "ap-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes",
  "base64",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "ap-gui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ap-core",
  "eframe",

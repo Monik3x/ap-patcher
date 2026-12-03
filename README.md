@@ -10,6 +10,8 @@ The patcher keeps launcher-checked file sizes (`resources.assets`, `boot.config`
 
 Every source uses Lani27's `english-data.zip` as the base pack for game asset mapping, optional mods, UI layout rules, and fallback strings (such as SDK login prompts).
 
+Lani27 packs are checked against the SHA-256 digests published in its `channel.json` and `languages.json`. The other sources are git repositories, so each release of `ap-patcher` pins the upstream commit it syncs (run `ap-patch sources` to see them). An upstream change reaches you only after a new release updates the pin, or when you opt in with `ap-patch sync --unpinned`.
+
 | Source ID | Project | Languages | Upstream license | Notes |
 | --- | --- | --- | --- | --- |
 | `lani27` | [Lani27/azur-promilia-english-patch](https://github.com/Lani27/azur-promilia-english-patch) | `en`, `de`, `es`, `fr`, `id`, `pt-BR` | Upstream community | Base pack (72.2k text rows, 89 UI graphics, 69 UI layouts, 28 mods, news) plus hosted language overlays. Thai/Korean SDF font packs (`th`/`ko`) are not yet supported. |
@@ -25,6 +27,10 @@ Every source uses Lani27's `english-data.zip` as the base pack for game asset ma
 - **Optional mods.** Camera fade, motion blur, radial blur, camera shake, camera smoothing, HUD UID hiding, mob render distance (`--mob-distance`), DX11 async shaders (`--async-shaders`), and TAA disable (`--disable-taa`).
 - **Public news cache.** Translates live JP announcements into BestHTTP `HTTPCache` (`--news`).
 - **Full-text camera hook.** Optional `--full-text` toggle; requires the managed HybridCLR helper already present under `LocalLow\YostarJP\AzurPromiliaJP\CodeRes\HybridCLR\HotfixDlls` (not bundled here).
+
+## Download
+
+Prebuilt Windows binaries (`ap-patch-gui.exe` and `ap-patch.exe`) are attached to each [GitHub release](https://github.com/Monik3x/ap-patcher/releases), with a `.sha256` file for the zip.
 
 ## Build
 
@@ -47,7 +53,8 @@ Run `target\release\ap-patch-gui.exe`:
 2. Click **Sync Base Pack (Lani27)** once to download and verify `english-data.zip`.
 3. Pick your **Translation source** and **Language**. If you chose anything other than Lani27 English, click **Sync Selected Source** to pull and compile that pack.
 4. Pick any mods you want on the **Mods** tab, then click **Apply Patch**.
-5. Use **Restore Japanese** to roll back to stock files before a game update (Azur Promilia's incremental updater reuses local bundle slices when building new `.r` packs, so updating while patched can carry old patched bundles forward into new packs until repaired), or **Recover Interrupted Patch** if a patch was killed mid-write.
+5. If the game updates while patched, the patcher shows a notice the next time it starts. Open **Diagnostics**, choose **Retire Stale Receipt**, then apply the patch again.
+6. Use **Restore Japanese** to roll back to stock files before a game update (Azur Promilia's incremental updater reuses local bundle slices when building new `.r` packs, so updating while patched can carry old patched bundles forward into new packs until repaired), or **Recover Interrupted Patch** if a patch was killed mid-write.
 
 ## CLI examples
 
@@ -64,6 +71,9 @@ Run `target\release\ap-patch-gui.exe`:
 .\target\release\ap-patch.exe sync --source ph1-st --out-dir packs
 .\target\release\ap-patch.exe sync --source kowa-lski --out-dir packs
 .\target\release\ap-patch.exe sync --source ruza-lang --lang id --out-dir packs
+
+# Sync a source's latest upstream commit instead of the pinned one (not yet verified against the game)
+.\target\release\ap-patch.exe sync --source kibotl --lang en --unpinned --out-dir packs
 
 # Apply a synced source with optional mods
 .\target\release\ap-patch.exe apply `
