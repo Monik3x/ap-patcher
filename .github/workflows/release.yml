@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches workspace version
+        id: version
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'ap-cli' | Select-Object -ExpandProperty version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match workspace version $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Verify
+        run: python tools/check.py
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Package
+        id: package
+        run: |
+          $name = "ap-patcher-${{ steps.version.outputs.version }}-windows-x64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/ap-patch.exe, target/release/ap-patch-gui.exe, README.md, LICENSE, CHANGELOG.md $name
+          Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content -NoNewline "$name.zip.sha256"
+          "zip=$name.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Extract release notes
+        run: |
+          $lines = Get-Content CHANGELOG.md
+          $start = [array]::IndexOf($lines, ($lines | Where-Object { $_ -match '^## \[${{ steps.version.outputs.version }}\]' } | Select-Object -First 1))
+          if ($start -lt 0) { throw "CHANGELOG.md has no section for ${{ steps.version.outputs.version }}" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $end = $i; break } }
+          $lines[($start + 1)..($end - 1)] | Set-Content release-notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            "${{ steps.package.outputs.zip }}" "${{ steps.package.outputs.zip }}.sha256" `
+            --title "ap-patcher ${{ steps.version.outputs.version }}" `
+            --notes-file release-notes.md
