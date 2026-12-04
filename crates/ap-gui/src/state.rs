@@ -355,6 +355,7 @@ impl AppState {
         self.summary = None;
         self.health = None;
         self.build_notice = None;
+        self.acknowledged_drift = None;
         self.refresh_install_status();
         self.status_pending = self.valid_game_dir;
     }
@@ -399,16 +400,23 @@ impl AppState {
         matches!(drift, Some(BuildDrift::GameUpdated { .. }))
     }
 
-    /// Raise the update notice once per distinct drift, and drop it when the drift resolves.
+    /// Raise the update notice once per distinct drift, and drop it when interrupted or resolved.
     fn update_build_notice(&mut self) {
+        if self.install_status == InstallStatus::Interrupted {
+            self.build_notice = None;
+            return;
+        }
         match self.inspection().map(|s| &s.build_drift) {
             Some(drift @ BuildDrift::GameUpdated { .. }) => {
                 if self.acknowledged_drift.as_ref() != Some(drift) {
                     self.build_notice = Some(drift.clone());
                 }
             }
-            Some(_) => self.build_notice = None,
-            None => {}
+            Some(BuildDrift::Stock | BuildDrift::Aligned) => {
+                self.build_notice = None;
+                self.acknowledged_drift = None;
+            }
+            Some(BuildDrift::Unknown { .. }) | None => self.build_notice = None,
         }
     }
 
@@ -1206,6 +1214,43 @@ mod tests {
         assert!(
             state.build_notice.is_none(),
             "retired receipt clears notice"
+        );
+
+        // Resolving drift clears acknowledgement so the same drift raises a notice again.
+        publish(&mut state, update("default_package"));
+        assert_eq!(
+            state.build_notice,
+            Some(update("default_package")),
+            "resolving drift must clear acknowledged drift"
+        );
+        state.dismiss_build_notice();
+        assert!(state.build_notice.is_none());
+
+        // Switching game folders clears acknowledged drift so the same drift notifies on the new folder.
+        state.refresh_valid_game_dir();
+        publish(&mut state, update("default_package"));
+        assert_eq!(
+            state.build_notice,
+            Some(update("default_package")),
+            "folder switch must reset acknowledged drift"
+        );
+
+        // Interrupted transaction suppresses the update notice because Retire is disabled until recovered.
+        let mut interrupted = engine.inspect_status().unwrap();
+        interrupted.interrupted_transaction = true;
+        interrupted.build_drift = update("static_package");
+        assert!(state.begin_status_refresh());
+        tx.send(WorkerMsg::Status(Ok(Box::new(InstallSummary {
+            status: interrupted,
+            backups: Ok((0, 0)),
+        }))))
+        .unwrap();
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        state.drain_messages();
+        assert_eq!(state.install_status, InstallStatus::Interrupted);
+        assert!(
+            state.build_notice.is_none(),
+            "interrupted install must not show update modal pointing to disabled Retire action"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -2,7 +2,17 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
-## [0.8.0]
+## [0.8.1] - 2026-12-04
+
+### Fixed
+
+- Reset acknowledged build drift when switching game folders or resolving drift, and suppress the game-update popup while an interrupted patch or repair journal requires recovery first.
+- Update the game-update popup, Translation tab action bar, and README guidance so post-update recovery points to Diagnostics health checks, cache repair/purge or launcher repair, and base-pack re-sync when `GameAssembly.dll` changes.
+- Show the pinned commit SHA in the GUI translation source tooltip and add unit test coverage for pinned vs. unpinned commit resolution.
+- Validate `CHANGELOG.md` up front in the release workflow with escaped version matching, non-empty section checks, `env:`-passed tag inputs, and a trailing newline in `.sha256` files.
+- Fix stale format verification tags, manifest search paths, UnityCN header/cipher details, command flags, and combination count in `docs/file-formats.md` and `docs/verification.md`.
+
+## [0.8.0] - 2026-12-03
 
 First release with prebuilt Windows binaries.
 

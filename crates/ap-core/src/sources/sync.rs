@@ -108,7 +108,7 @@ fn resolve_github_branch_sha(
     Ok(commit.sha)
 }
 
-fn resolve_commit(
+pub(crate) fn resolve_commit(
     source: TranslationSourceId,
     revision: UpstreamRevision,
     resolve_head: impl FnOnce() -> Result<String>,

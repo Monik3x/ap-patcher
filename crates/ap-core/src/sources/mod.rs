@@ -273,6 +273,40 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_commit_uses_pin_without_network_and_latest_calls_resolver() {
+        use super::sync::resolve_commit;
+
+        let expected_pin = TranslationSourceId::KiboTl
+            .descriptor()
+            .pinned_commit
+            .unwrap();
+        let pinned = resolve_commit(
+            TranslationSourceId::KiboTl,
+            UpstreamRevision::Pinned,
+            || {
+                panic!("pinned resolution must not call branch resolver");
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned, expected_pin);
+
+        let latest = resolve_commit(
+            TranslationSourceId::KiboTl,
+            UpstreamRevision::Latest,
+            || Ok("0123456789abcdef0123456789abcdef01234567".into()),
+        )
+        .unwrap();
+        assert_eq!(latest, "0123456789abcdef0123456789abcdef01234567");
+
+        assert!(resolve_commit(
+            TranslationSourceId::Lani27,
+            UpstreamRevision::Pinned,
+            || Ok(String::new())
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_overlay_gz_autodetects_community_and_external() {
         let tmp = tempfile::tempdir().unwrap();
         let full = br#"{"1495183":"Pedang Api"}"#;

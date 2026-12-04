@@ -502,6 +502,13 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
     let Some(drift) = &state.build_notice else {
         return;
     };
+    let assembly_changed = matches!(
+        drift,
+        BuildDrift::GameUpdated {
+            assembly_changed: true,
+            ..
+        }
+    );
     let changes = build_change_lines(drift);
     let frame = egui::Frame::new()
         .fill(palette::SURFACE)
@@ -525,7 +532,7 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
             ui.label(
                 egui::RichText::new(
                     "The updater can carry patched files into the new build, so text, UI, or \
-                     downloads may break until the patch is retired and applied again.",
+                     downloads may break until the old patch is cleared and applied again.",
                 )
                 .color(palette::TEXT_SECONDARY),
             );
@@ -540,12 +547,19 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
                 }
             }
             ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(
-                    "Open Diagnostics and choose Retire Stale Receipt, then apply the patch again.",
-                )
-                .color(palette::TEXT_SECONDARY),
-            );
+            let next_step = if assembly_changed {
+                "Open Diagnostics and run Health Check. If it reports dirty cache packs, use Heal \
+                 Dirty Packs or Purge Broken Cache Packs (and launch the game to finish any \
+                 re-downloads), or run launcher repair if shipped files still hold the old patch. \
+                 Then choose Retire Stale Receipt and sync the base pack for the new build before \
+                 applying again."
+            } else {
+                "Open Diagnostics and run Health Check. If it reports dirty cache packs, use Heal \
+                 Dirty Packs or Purge Broken Cache Packs (and launch the game to finish any \
+                 re-downloads), or run launcher repair if shipped files still hold the old patch. \
+                 Then choose Retire Stale Receipt before applying again."
+            };
+            ui.label(egui::RichText::new(next_step).color(palette::TEXT_SECONDARY));
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 open_diagnostics = theme::primary_button(ui, true, "Open Diagnostics").clicked();

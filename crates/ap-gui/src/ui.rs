@@ -221,6 +221,19 @@ fn render_translation_action_bar(
                                 .size(12.0)
                                 .color(palette::TEXT_MUTED),
                         );
+                    } else if state.install_status == InstallStatus::GameUpdated {
+                        ui.label(theme::semibold_text(
+                            "Game updated since last patch",
+                            13.0,
+                            palette::WARNING_FG,
+                        ));
+                        ui.label(
+                            RichText::new(
+                                "Open Diagnostics to check health and clear the stale receipt before applying.",
+                            )
+                            .size(12.0)
+                            .color(palette::TEXT_MUTED),
+                        );
                     } else if !valid_game {
                         ui.label(theme::semibold_text(
                             "Waiting for game folder",
@@ -288,25 +301,31 @@ fn render_translation_action_bar(
                             worker::start_recover(state, ctx);
                         }
                     } else {
-                        let can_apply = !busy && valid_game && state.can_apply_overlay();
                         let has_receipt = state.install_status == InstallStatus::Patched
                             || state
                                 .inspection()
                                 .is_some_and(|s| s.installed_receipt.is_some());
-                        let apply_label = if has_receipt {
-                            "Reapply Patch"
+                        if state.install_status == InstallStatus::GameUpdated {
+                            if theme::primary_button(ui, !busy, "Open Diagnostics").clicked() {
+                                state.tab = Tab::Diagnostics;
+                            }
                         } else {
-                            "Apply Patch"
-                        };
-                        let apply_resp = theme::primary_button(ui, can_apply, apply_label);
-                        if apply_resp.clicked() {
-                            worker::start_apply_patch(state, ctx);
-                        } else if !can_apply && !busy {
-                            apply_resp.on_disabled_hover_text(if !valid_game {
-                                "Select a valid AZUPRO_JP installation folder first."
+                            let can_apply = !busy && valid_game && state.can_apply_overlay();
+                            let apply_label = if has_receipt {
+                                "Reapply Patch"
                             } else {
-                                "Sync the selected translation source before applying."
-                            });
+                                "Apply Patch"
+                            };
+                            let apply_resp = theme::primary_button(ui, can_apply, apply_label);
+                            if apply_resp.clicked() {
+                                worker::start_apply_patch(state, ctx);
+                            } else if !can_apply && !busy {
+                                apply_resp.on_disabled_hover_text(if !valid_game {
+                                    "Select a valid AZUPRO_JP installation folder first."
+                                } else {
+                                    "Sync the selected translation source before applying."
+                                });
+                            }
                         }
 
                         let can_restore = !busy && has_receipt;
@@ -448,10 +467,14 @@ fn render_translation_tab(
                     .size(12.5)
                     .color(palette::TEXT_MUTED),
             );
-            summary_resp.on_hover_text(format!(
+            let mut hover = format!(
                 "{}\n\nSync method: {}",
                 active_desc.caveat, active_desc.sync_method
-            ));
+            );
+            if let Some(sha) = active_desc.pinned_commit {
+                hover.push_str(&format!("\nPinned commit: {}", &sha[..10.min(sha.len())]));
+            }
+            summary_resp.on_hover_text(hover);
         }
 
         ui.add_space(2.0);

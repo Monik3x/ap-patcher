@@ -50,10 +50,10 @@ This produces:
 Run `target\release\ap-patch-gui.exe`:
 
 1. Confirm or browse to your `AZUPRO_JP` game folder (auto-detected when possible).
-2. Click **Sync Base Pack (Lani27)** once to download and verify `english-data.zip`.
-3. Pick your **Translation source** and **Language**. If you chose anything other than Lani27 English, click **Sync Selected Source** to pull and compile that pack.
+2. Click **Sync Base Pack** once to download and verify `english-data.zip`.
+3. Pick your **Translation source** and **Language**. If you chose anything other than Lani27 English, click **Sync `<source>` [`<lang>`]** to pull and compile that pack.
 4. Pick any mods you want on the **Mods** tab, then click **Apply Patch**.
-5. If the game updates while patched, the patcher shows a notice the next time it starts. Open **Diagnostics**, choose **Retire Stale Receipt**, then apply the patch again.
+5. If the game updates while patched, the patcher shows a notice the next time it starts. Open **Diagnostics** and click **Run Health Check**. If it reports dirty cache packs, use **Heal Dirty Packs** or **Purge Broken Cache Packs** (and launch the game to finish any re-downloads), or run launcher repair if shipped files still hold the old patch. Then choose **Retire Stale Receipt** and apply the patch again (re-sync the base pack first if `GameAssembly.dll` changed).
 6. Use **Restore Japanese** to roll back to stock files before a game update (Azur Promilia's incremental updater reuses local bundle slices when building new `.r` packs, so updating while patched can carry old patched bundles forward into new packs until repaired), or **Recover Interrupted Patch** if a patch was killed mid-write.
 
 ## CLI examples

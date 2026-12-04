@@ -7,7 +7,7 @@ Each section is tagged with how far it has been checked:
 - **Pack-verified**: matches the published Lani27 data packs (`english-data.zip`, `channel.json`, `languages.json`) and the live JP news pages.
 - **Client-verified**: also checked against files from an installed Azur Promilia JP PC client (`1.0.2`) and the official Yostar launcher's size check.
 
-## 1. Protected IL2CPP metadata (`global-metadata.dat`) — pack-verified
+## 1. Protected IL2CPP metadata (`global-metadata.dat`) — client-verified
 
 Implemented in `codec.rs`.
 
@@ -28,7 +28,7 @@ Implemented in `codec.rs`.
   - `fieldRefs`: word `0x2e` (stride `8`, `typeIndex` at `+0x00`, `fieldOffset` at `+0x04`)
 - **Runtime keys**: the MMap AES-256 key and IV, the UnityCN AES-128 key, and the PlayerPrefs XOR key are recovered from the decoded metadata using the tokens in `mapping.profiles[]`. No game keys are hard-coded.
 
-## 2. MMap archive cipher (`vstring.bytes`, `table_data.bytes`) — pack-verified
+## 2. MMap archive cipher (`vstring.bytes`, `table_data.bytes`) — client-verified
 
 Implemented in `codec.rs`.
 
@@ -37,7 +37,7 @@ Implemented in `codec.rs`.
 - `0x0008..0x1018`: AES-256-CBC (PKCS#7) ciphertext of a 4,096-byte XOR key table.
 - `0x1018..`: payload XORed in place with `key_table[(key_table[(pos >> 12) & 0xff] + pos) & 0xfff]`.
 
-## 3. VString pool (`vstring-absolute-v1`) — pack-verified
+## 3. VString pool (`vstring-absolute-v1`) — client-verified
 
 Implemented in `vstring.rs`.
 
@@ -50,7 +50,7 @@ Implemented in `vstring.rs`.
 - `offsets_table_off`: `string_count` absolute `u32 LE` offsets to `[i32 LE length][UTF-8 bytes]` records. Length `-1` is a null slot.
 - **Patching rule**: untouched bytes and buckets are preserved verbatim. New strings and rewritten buckets are appended at the tail, and only touched bucket slots change.
 
-## 4. MMap tables (`LRGB1001`) and gameplay context keys — pack-verified
+## 4. MMap tables (`LRGB1001`) and gameplay context keys — client-verified
 
 Implemented in `mmap_table.rs` and `hash.rs`.
 
@@ -71,7 +71,7 @@ Implemented in `mmap_table.rs` and `hash.rs`.
 Implemented in `yooasset.rs`.
 
 - Strings are prefixed by a `u16 LE` byte length.
-- Manifest search locations: `<data_dir>/.res/<pkg>/`, `<data_dir>/.res/<pkg>/ManifestFiles/`, and `<data_dir>/StreamingAssets/yoo/<pkg>/` (plus `ManifestFiles/`).
+- Manifest search locations (cache before shipped): `<data_dir>/.res/<pkg>/ManifestFiles/`, `<data_dir>/.res/<pkg>/`, `<data_dir>/StreamingAssets/.res/<pkg>/ManifestFiles/`, and `<data_dir>/StreamingAssets/.res/<pkg>/`.
 - Package contents:
   - `vstring.bytes`: `raw_base_package`
   - `table_data.bytes`: `raw_streaming_package`
@@ -86,11 +86,11 @@ Implemented in `yooasset.rs`.
 
 ## 6. UnityFS v7/v8, UnityCN, and launcher size checks — client-verified
 
-Implemented in `unityfs.rs`.
+Implemented in `unityfs.rs` and `codec.rs`.
 
 - Standard UnityFS header, blocks info, and directory nodes, with uncompressed, LZ4/LZ4HC, and LZMA blocks.
-- **UnityCN** (`flags & 0x1400 != 0`): 70-byte header (`#$manjuuunity*!@`, signature, AES-128-ECB encrypted 16-byte S-box and 16-byte key schedule).
-- **LZ4 block cipher**: the outer token index starts at the block index and increments per LZ4 token. A per-token sub-index starts at the token index and advances for each transformed control byte, extended literal length byte, offset byte, and extended match length byte. Untouched bundles are returned byte-for-byte without re-encoding.
+- **UnityCN** (`flags & 0x1400 != 0`): 70-byte (`0x46`) header. `hdr[0x25..0x35] XOR AES-128-ECB(key, hdr[0x35..0x45])` must match `#$manjuuunity*!@`, and `hdr[0x04..0x14] XOR AES-128-ECB(key, hdr[0x14..0x24])` unpacks into 32 nibbles: a 16-nibble decryption S-box permutation followed by a 16-nibble 4×4 transposed key matrix.
+- **LZ4 block cipher**: `token_idx` starts at `block_index`. Each LZ4 sequence transforms its control byte using `token_idx`, increments `token_idx` by 1, then initializes `sub_idx = token_idx` and advances `sub_idx` across that sequence's extended literal-length bytes, 2-byte match offset, and extended match-length bytes without feeding back into `token_idx`. Raw literal bytes and untouched bundles are returned byte-for-byte without re-encoding.
 - **Launcher size check**: the Yostar launcher's `LocalGameStartCheck` compares on-disk sizes with `manifest.json` for `resources.assets`, `boot.config`, and every `StreamingAssets/.res/` archive. Any mismatch triggers a repair. To keep sizes exact:
   - `SerializedFile::serialize_preserving_layout` patches objects in place when they fit, and `serialize_exact_size` repacks and zero-pads `resources.assets` to its original length when they don't.
   - `UnityFsBundle::rebuild_to_fit` keeps untouched blocks verbatim, recompresses dirty blocks with LZ4HC (keeping UnityCN encryption), pads to the original slot size, and falls back to unencrypted LZMA for dirty or largest blocks when LZ4HC overflows.
@@ -118,7 +118,7 @@ Implemented in `news.rs`, `settings.rs`, and `tx.rs`.
   - The index at `<root>\Library` holds a `u32 LE` version (`3`), an `i64 LE` timestamp, a `u32 LE` entry count, and varint-prefixed URL records (`body_length`, `mapped_name`, `etag`, `last_modified`).
   - Each response lives at `<root>\HTTPCache\<MAPPED_NAME_UPPER_HEX>` (ID `10` → `HTTPCache\A`) as a complete `HTTP/1.1 200 OK` response with validators and a UTF-8 HTML body.
   - Updates validate the whole batch first, allocate new mapped IDs so existing responses survive a failure, publish `Library` atomically, and read everything back.
-- **DX11 async shaders**: `boot.config` is replaced transactionally, keeping its exact original bytes (or absence) across apply, restore, and recovery.
+- **DX11 async shaders**: `boot.config` is replaced transactionally, preserving its exact original byte length on apply and restoring its original bytes (or absence) across restore and recovery.
 - **Disable TAA**: reads the active `lastUid` on every apply, records the original `setting_{uid}_36_h...` and `setting_{uid}_42_h...` values in the journal before writing `HKCU\Software\YostarJP\AzurPromiliaJP`, then writes `"1\0"` (`REG_BINARY`, XOR + Base64).
 - **Transactions**: an exclusive OS lock on `.ap-patcher.lock` (released by the OS if the process dies). Reused `<sha>.bak` backups are verified by SHA-256 before any write. `gameplay-transaction.json` records `originally_absent`, `original_sha256`, `pre_tx_sha256`, and `patched_sha256` for every file, plus TAA backups. Files are replaced with `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. The receipt and journal stay until both file and settings restoration succeed.
 
