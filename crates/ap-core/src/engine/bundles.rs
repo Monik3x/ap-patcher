@@ -4,9 +4,9 @@ use crate::catalog::{CatalogIndex, FieldKind, PatchMapping, TranslationCatalog, 
 use crate::error::{PatchError, Result};
 use crate::serialized::{
     apply_full_text_camera_hook, apply_graphic_patch_in_bundle, apply_grouped_object_edits,
-    decode_text_asset, encode_text_asset, parse_unity_aligned_string, patch_packed_startup_csv,
-    patch_static_ui_table, resolve_assetbundle_container_path_ids, zero_text_component_alpha,
-    SerializedFile, CLASS_MONO_BEHAVIOUR, CLASS_TEXT_ASSET,
+    decode_text_asset, encode_text_asset, find_hud_uid_text_components, hide_text_component,
+    parse_unity_aligned_string, patch_packed_startup_csv, patch_static_ui_table,
+    resolve_assetbundle_container_path_ids, SerializedFile, CLASS_MONO_BEHAVIOUR, CLASS_TEXT_ASSET,
 };
 use crate::vstring::VStringPool;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -282,7 +282,7 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                         Err(e) => return Err(e),
                     };
                     if spec.optional_features.contains("hide_hud_uid") {
-                        let _ = zero_text_component_alpha(&mut sf, *path_id)?;
+                        let _ = hide_text_component(&mut sf, *path_id)?;
                     }
                     matched_path_ids.insert(*path_id);
                     if applied > 0 {
@@ -310,6 +310,10 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                 ui_layout_objects_skipped += 1;
             }
         }
+    }
+
+    if applied_optional_features.contains("hide_hud_uid") {
+        optional_mod_fields_patched += hide_baked_hud_uid(workspace, vpool)?;
     }
 
     Ok(UiAndModsOutcome {
@@ -409,6 +413,49 @@ pub(super) fn patch_full_text_camera(
         }
     }
     Ok(())
+}
+
+const HUD_ROOT_PACKAGE: &str = "default_package";
+const HUD_ROOT_ASSET: &str = "Assets/ResourcesAssets/Scene/Prefab/[Game UI Root].prefab";
+
+/// The in-game HUD shows the network-info module baked into `[Game UI Root].prefab`
+/// (`NetworkInfo/moduleNetworkInfo/txt_uid`), not the standalone `moduleNetworkInfo.prefab` that
+/// the mapping targets. Hide that copy too, found by its hierarchy. Returns the number of text
+/// components hidden and fails if the asset or label is missing.
+fn hide_baked_hud_uid(workspace: &mut BundleWorkspace<'_>, vpool: &VStringPool) -> Result<usize> {
+    let bkey = workspace
+        .ensure_bundle(HUD_ROOT_PACKAGE, HUD_ROOT_ASSET, vpool)?
+        .ok_or_else(|| {
+            PatchError::Mod(format!(
+                "hide_hud_uid: '{HUD_ROOT_ASSET}' not found in '{HUD_ROOT_PACKAGE}'"
+            ))
+        })?;
+    let bundle = workspace.bundle_mut(&bkey);
+    let mut hidden = 0usize;
+    for node in &mut bundle.nodes {
+        let Ok(mut sf) = SerializedFile::parse(&node.data) else {
+            continue;
+        };
+        let targets = find_hud_uid_text_components(&sf)?;
+        if targets.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        for path_id in &targets {
+            changed |= hide_text_component(&mut sf, *path_id)?;
+        }
+        hidden += targets.len();
+        if changed {
+            node.data = sf.serialize_preserving_layout(&node.data);
+            bundle.dirty = true;
+        }
+    }
+    if hidden == 0 {
+        return Err(PatchError::Mod(format!(
+            "hide_hud_uid: network-info UID label not found in '{HUD_ROOT_ASSET}'"
+        )));
+    }
+    Ok(hidden)
 }
 
 /// Upstream moved `hide_hud_uid` to a proprietary HybridCLR runtime helper and left a no-op

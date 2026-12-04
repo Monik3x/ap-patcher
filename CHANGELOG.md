@@ -2,6 +2,12 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [Unreleased]
+
+### Fixed
+
+- **Hide HUD UID** now hides the UID on the in-game HUD. The HUD uses a copy of the network-info module built into `[Game UI Root].prefab`, which the mod never patched. The mod now hides that copy as well, and also shrinks the UID label to zero scale. Ping and signal bars are unaffected. Reapply the mod to pick up the fix.
+
 ## [0.8.1] - 2026-12-04
 
 ### Fixed

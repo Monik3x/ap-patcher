@@ -26,6 +26,7 @@ What has been tested, how, and what hasn't been tested yet. Real-client runs use
 | Official launcher size check | `inspect manifest-diff` and `verify_client.py --full` | Verified |
 | Desktop GUI state machine | Headless tests: picker cancel, pack cache invalidation, sticky close, worker panic, source selection, drift refresh, update notice, diagnostics state | Verified (headless) |
 | Desktop GUI against a real client | Lani27 English applied to a real install through the GUI. Diagnostics checked on a restored isolated client | Verified for Lani27 English |
+| `hide_hud_uid` on a real client, package `3330236` | Reapplied to a live install, logged in, and checked the HUD: UID hidden, ping and signal bars still shown (2026-12-04) | Verified |
 
 ## Not yet verified on a real client
 

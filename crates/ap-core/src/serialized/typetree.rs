@@ -1,5 +1,6 @@
 use super::{
-    align4, write_unity_aligned_string, SerializedFile, TypeTreeNode, CLASS_MONO_BEHAVIOUR,
+    align4, write_unity_aligned_string, SerializedFile, TypeTreeNode, CLASS_GAME_OBJECT,
+    CLASS_MONO_BEHAVIOUR, CLASS_RECT_TRANSFORM,
 };
 use crate::catalog::{FieldKind, FullTextCameraSpec, TypedFieldEdit, UnityObjectPatch};
 use crate::error::{PatchError, Result};
@@ -362,6 +363,195 @@ pub fn zero_text_component_alpha(sf: &mut SerializedFile, path_id: i64) -> Resul
     if let Some(FieldLookup::Unique(span)) = spans.get("m_fontColor32.rgba") {
         if span.size == 4 && data[span.offset + 3] != 0 {
             data[span.offset + 3] = 0;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn read_string_field(
+    spans: &HashMap<String, FieldLookup>,
+    data: &[u8],
+    path: &str,
+) -> Option<String> {
+    let Some(FieldLookup::Unique(span)) = spans.get(path) else {
+        return None;
+    };
+    let len = u32::from_le_bytes(data.get(span.offset..span.offset + 4)?.try_into().ok()?) as usize;
+    let bytes = data.get(span.offset + 4..span.offset + 4 + len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Find the text components of the network-info HUD UID label: the GameObject named `txt_uid`
+/// whose parent also has `txt_net` and `imgNet` children. The label exists both in
+/// `moduleNetworkInfo.prefab` and baked into `[Game UI Root].prefab`, which is the copy the
+/// in-game HUD shows. Returns an empty list when the file has no such label and errors when
+/// more than one matches.
+pub fn find_hud_uid_text_components(sf: &SerializedFile) -> Result<Vec<i64>> {
+    let mut names: HashMap<i64, String> = HashMap::new();
+    let mut parents: HashMap<i64, i64> = HashMap::new();
+    let mut rect_owner: HashMap<i64, i64> = HashMap::new();
+    let mut texts: Vec<(i64, i64)> = Vec::new();
+    for obj in &sf.objects {
+        let ty = &sf.types[obj.type_index as usize];
+        if !matches!(
+            ty.class_id,
+            CLASS_GAME_OBJECT | CLASS_RECT_TRANSFORM | CLASS_MONO_BEHAVIOUR
+        ) {
+            continue;
+        }
+        let spans = map_typetree_fields(&ty.nodes, &obj.data)?;
+        match ty.class_id {
+            CLASS_GAME_OBJECT => {
+                if let Some(name) = read_string_field(&spans, &obj.data, "m_Name") {
+                    names.insert(obj.path_id, name);
+                }
+            }
+            CLASS_RECT_TRANSFORM => {
+                let go = read_i64_field(&spans, &obj.data, "m_GameObject.m_PathID")?;
+                let father = read_i64_field(&spans, &obj.data, "m_Father.m_PathID")?;
+                rect_owner.insert(obj.path_id, go);
+                parents.insert(go, father);
+            }
+            _ => {
+                if spans.contains_key("m_text") {
+                    let go = read_i64_field(&spans, &obj.data, "m_GameObject.m_PathID")?;
+                    texts.push((obj.path_id, go));
+                }
+            }
+        }
+    }
+    let named = |name: &str| -> Vec<i64> {
+        names
+            .iter()
+            .filter(|(_, n)| n.as_str() == name)
+            .map(|(go, _)| *go)
+            .collect()
+    };
+    let has_sibling = |father: i64, name: &str| {
+        named(name)
+            .iter()
+            .any(|go| parents.get(go) == Some(&father))
+    };
+    let labels: Vec<i64> = named("txt_uid")
+        .into_iter()
+        .filter(|go| {
+            parents.get(go).is_some_and(|father| {
+                rect_owner.contains_key(father)
+                    && has_sibling(*father, "txt_net")
+                    && has_sibling(*father, "imgNet")
+            })
+        })
+        .collect();
+    match labels.as_slice() {
+        [] => Ok(Vec::new()),
+        [label] => {
+            let mut found: Vec<i64> = texts
+                .iter()
+                .filter(|(_, go)| go == label)
+                .map(|(pid, _)| *pid)
+                .collect();
+            found.sort_unstable();
+            if found.is_empty() {
+                return Err(PatchError::Format(format!(
+                    "HUD UID GameObject path_id={label} has no text component"
+                )));
+            }
+            Ok(found)
+        }
+        _ => Err(PatchError::Format(format!(
+            "found {} network-info HUD UID labels in one file",
+            labels.len()
+        ))),
+    }
+}
+
+/// Hide a text component in place: `m_Enabled = 0`, zero alpha, and zero scale on its
+/// `RectTransform`.
+pub fn hide_text_component(sf: &mut SerializedFile, path_id: i64) -> Result<bool> {
+    let Some(idx) = sf.objects.iter().position(|o| o.path_id == path_id) else {
+        return Ok(false);
+    };
+    let spans = map_typetree_fields(
+        &sf.types[sf.objects[idx].type_index as usize].nodes,
+        &sf.objects[idx].data,
+    )?;
+    let enabled = resolve_unique_field(&spans, "m_Enabled")?;
+    if enabled.size != 1 {
+        return Err(PatchError::Format(format!(
+            "field 'm_Enabled' has size {}",
+            enabled.size
+        )));
+    }
+    let data = &mut sf.objects[idx].data;
+    let mut changed = data[enabled.offset] != 0;
+    data[enabled.offset] = 0;
+    changed |= zero_text_component_alpha(sf, path_id)?;
+    changed |= zero_component_rect_transform_scale(sf, path_id)?;
+    Ok(changed)
+}
+
+fn read_i64_field(spans: &HashMap<String, FieldLookup>, data: &[u8], path: &str) -> Result<i64> {
+    let span = resolve_unique_field(spans, path)?;
+    if span.size != 8 {
+        return Err(PatchError::Format(format!(
+            "field '{path}' has size {}",
+            span.size
+        )));
+    }
+    Ok(i64::from_le_bytes(
+        data[span.offset..span.offset + 8].try_into().unwrap(),
+    ))
+}
+
+/// Zero `m_LocalScale` on the `RectTransform` that shares a GameObject with `component_path_id`.
+/// Game code can re-enable a text component or overwrite its color at runtime; a zero scale
+/// still hides it. Fails unless exactly one same-file `RectTransform` owns that GameObject.
+pub fn zero_component_rect_transform_scale(
+    sf: &mut SerializedFile,
+    component_path_id: i64,
+) -> Result<bool> {
+    let Some(comp_idx) = sf
+        .objects
+        .iter()
+        .position(|o| o.path_id == component_path_id)
+    else {
+        return Ok(false);
+    };
+    let comp = &sf.objects[comp_idx];
+    let comp_spans = map_typetree_fields(&sf.types[comp.type_index as usize].nodes, &comp.data)?;
+    let game_object = read_i64_field(&comp_spans, &comp.data, "m_GameObject.m_PathID")?;
+
+    let mut owners = Vec::new();
+    for (idx, obj) in sf.objects.iter().enumerate() {
+        let ty = &sf.types[obj.type_index as usize];
+        if ty.class_id != CLASS_RECT_TRANSFORM {
+            continue;
+        }
+        let spans = map_typetree_fields(&ty.nodes, &obj.data)?;
+        if read_i64_field(&spans, &obj.data, "m_GameObject.m_PathID")? == game_object {
+            owners.push((idx, spans));
+        }
+    }
+    let [(rect_idx, spans)] = owners.as_slice() else {
+        return Err(PatchError::Format(format!(
+            "expected one RectTransform for GameObject path_id={game_object}, found {}",
+            owners.len()
+        )));
+    };
+
+    let data = &mut sf.objects[*rect_idx].data;
+    let mut changed = false;
+    for axis in ["m_LocalScale.x", "m_LocalScale.y", "m_LocalScale.z"] {
+        let span = resolve_unique_field(spans, axis)?;
+        if span.size != 4 {
+            return Err(PatchError::Format(format!(
+                "field '{axis}' has size {}",
+                span.size
+            )));
+        }
+        if data[span.offset..span.offset + 4] != 0.0f32.to_le_bytes() {
+            data[span.offset..span.offset + 4].copy_from_slice(&0.0f32.to_le_bytes());
             changed = true;
         }
     }
@@ -794,5 +984,241 @@ mod tests {
         assert_eq!(&sf.objects[0].data[8..12], &0.0f32.to_le_bytes());
         assert_eq!(&sf.objects[0].data[12..16], &[0xff, 0xff, 0xff, 0x00]);
         assert!(!zero_text_component_alpha(&mut sf, 77).unwrap());
+    }
+
+    fn rect_scale_file(rect_owners: &[i64]) -> SerializedFile {
+        let pptr_go = |level: u8| {
+            vec![
+                TypeTreeNode::synthetic(level, "PPtr<GameObject>", "m_GameObject", -1, 0),
+                TypeTreeNode::synthetic(level + 1, "int", "m_FileID", 4, 0),
+                TypeTreeNode::synthetic(level + 1, "SInt64", "m_PathID", 8, 0),
+            ]
+        };
+        let mut text_nodes = vec![TypeTreeNode::synthetic(0, "MonoBehaviour", "Base", -1, 0)];
+        text_nodes.extend(pptr_go(1));
+        let mut rect_nodes = vec![TypeTreeNode::synthetic(0, "RectTransform", "Base", -1, 0)];
+        rect_nodes.extend(pptr_go(1));
+        rect_nodes.extend([
+            TypeTreeNode::synthetic(1, "Vector3f", "m_LocalScale", -1, 0),
+            TypeTreeNode::synthetic(2, "float", "x", 4, 0),
+            TypeTreeNode::synthetic(2, "float", "y", 4, 0),
+            TypeTreeNode::synthetic(2, "float", "z", 4, 0),
+        ]);
+        let ty = |class_id, nodes| SerializedType {
+            class_id,
+            is_stripped: 0,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: [0; 16],
+            nodes,
+            raw_string_buffer: None,
+            type_dependencies: vec![],
+        };
+        let go_ref = |go: i64| {
+            let mut d = 0i32.to_le_bytes().to_vec();
+            d.extend_from_slice(&go.to_le_bytes());
+            d
+        };
+        let mut objects = vec![SerializedObject {
+            path_id: 77,
+            type_index: 0,
+            data: go_ref(5),
+        }];
+        for (i, owner) in rect_owners.iter().enumerate() {
+            let mut data = go_ref(*owner);
+            for _ in 0..3 {
+                data.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            objects.push(SerializedObject {
+                path_id: 200 + i as i64,
+                type_index: 1,
+                data,
+            });
+        }
+        SerializedFile {
+            version: SERIALIZED_VERSION_22,
+            unity_version: "0.0.0".into(),
+            target_platform: TARGET_WIN64,
+            enable_type_tree: true,
+            types: vec![
+                ty(CLASS_MONO_BEHAVIOUR, text_nodes),
+                ty(CLASS_RECT_TRANSFORM, rect_nodes),
+            ],
+            objects,
+            trailing_metadata: vec![],
+        }
+    }
+
+    #[test]
+    fn test_zero_component_rect_transform_scale_targets_owning_rect_only() {
+        let mut sf = rect_scale_file(&[9, 5]);
+        assert!(zero_component_rect_transform_scale(&mut sf, 77).unwrap());
+        assert_eq!(
+            &sf.objects[1].data[12..24],
+            &[1.0f32; 3].map(f32::to_le_bytes).concat()[..]
+        );
+        assert_eq!(&sf.objects[2].data[12..24], &[0u8; 12]);
+        assert!(!zero_component_rect_transform_scale(&mut sf, 77).unwrap());
+        assert!(!zero_component_rect_transform_scale(&mut sf, 404).unwrap());
+    }
+
+    /// GameObjects `(path_id, name, parent GameObject or 0)`; each gets RectTransform
+    /// `path_id + 100`, and GameObjects whose name starts with `txt_` get a text component at
+    /// `path_id + 200`.
+    fn hud_file(gos: &[(i64, &str, i64)]) -> SerializedFile {
+        let pptr = |level: u8, name: &str| {
+            vec![
+                TypeTreeNode::synthetic(level, "PPtr<Object>", name, -1, 0),
+                TypeTreeNode::synthetic(level + 1, "int", "m_FileID", 4, 0),
+                TypeTreeNode::synthetic(level + 1, "SInt64", "m_PathID", 8, 0),
+            ]
+        };
+        let go_nodes = vec![
+            TypeTreeNode::synthetic(0, "GameObject", "Base", -1, 0),
+            TypeTreeNode::synthetic(1, "string", "m_Name", -1, 0),
+        ];
+        let mut rect_nodes = vec![TypeTreeNode::synthetic(0, "RectTransform", "Base", -1, 0)];
+        rect_nodes.extend(pptr(1, "m_GameObject"));
+        rect_nodes.extend(pptr(1, "m_Father"));
+        rect_nodes.push(TypeTreeNode::synthetic(
+            1,
+            "Vector3f",
+            "m_LocalScale",
+            -1,
+            0,
+        ));
+        for axis in ["x", "y", "z"] {
+            rect_nodes.push(TypeTreeNode::synthetic(2, "float", axis, 4, 0));
+        }
+        let mut text_nodes = vec![TypeTreeNode::synthetic(0, "MonoBehaviour", "Base", -1, 0)];
+        text_nodes.extend(pptr(1, "m_GameObject"));
+        text_nodes.extend([
+            TypeTreeNode::synthetic(1, "UInt8", "m_Enabled", 1, 0x4000),
+            TypeTreeNode::synthetic(1, "ColorRGBA", "m_Color", -1, 0),
+            TypeTreeNode::synthetic(2, "float", "a", 4, 0),
+            TypeTreeNode::synthetic(1, "string", "m_text", -1, 0),
+        ]);
+        let ty = |class_id, nodes| SerializedType {
+            class_id,
+            is_stripped: 0,
+            script_type_index: -1,
+            script_id: None,
+            old_type_hash: [0; 16],
+            nodes,
+            raw_string_buffer: None,
+            type_dependencies: vec![],
+        };
+        let pptr_bytes = |pid: i64| [0i32.to_le_bytes().as_slice(), &pid.to_le_bytes()].concat();
+        let mut objects = Vec::new();
+        for &(go, name, parent) in gos {
+            let mut data = Vec::new();
+            write_unity_aligned_string(&mut data, name);
+            objects.push(SerializedObject {
+                path_id: go,
+                type_index: 0,
+                data,
+            });
+            let mut data = pptr_bytes(go);
+            data.extend(pptr_bytes(if parent == 0 { 0 } else { parent + 100 }));
+            data.extend([1.0f32; 3].map(f32::to_le_bytes).concat());
+            objects.push(SerializedObject {
+                path_id: go + 100,
+                type_index: 1,
+                data,
+            });
+            if name.starts_with("txt_") {
+                let mut data = pptr_bytes(go);
+                data.extend([1, 0, 0, 0]);
+                data.extend(0.8f32.to_le_bytes());
+                write_unity_aligned_string(&mut data, name);
+                objects.push(SerializedObject {
+                    path_id: go + 200,
+                    type_index: 2,
+                    data,
+                });
+            }
+        }
+        SerializedFile {
+            version: SERIALIZED_VERSION_22,
+            unity_version: "0.0.0".into(),
+            target_platform: TARGET_WIN64,
+            enable_type_tree: true,
+            types: vec![
+                ty(CLASS_GAME_OBJECT, go_nodes),
+                ty(CLASS_RECT_TRANSFORM, rect_nodes),
+                ty(CLASS_MONO_BEHAVIOUR, text_nodes),
+            ],
+            objects,
+            trailing_metadata: vec![],
+        }
+    }
+
+    const NETWORK_INFO: [(i64, &str, i64); 4] = [
+        (1, "moduleNetworkInfo", 0),
+        (2, "txt_uid", 1),
+        (3, "txt_net", 1),
+        (4, "imgNet", 1),
+    ];
+
+    #[test]
+    fn test_hide_hud_uid_label_found_by_hierarchy_and_hidden() {
+        // A player-card style txt_uid without txt_net/imgNet siblings is not the HUD label.
+        let mut gos = NETWORK_INFO.to_vec();
+        gos.extend([(5, "pagePlayerCard", 0), (6, "txt_uid", 5)]);
+        let mut sf = hud_file(&gos);
+        assert_eq!(find_hud_uid_text_components(&sf).unwrap(), vec![202]);
+
+        let before = sf.clone();
+        assert!(hide_text_component(&mut sf, 202).unwrap());
+        let obj = |sf: &SerializedFile, pid: i64| {
+            sf.objects
+                .iter()
+                .find(|o| o.path_id == pid)
+                .unwrap()
+                .data
+                .clone()
+        };
+        let label = obj(&sf, 202);
+        assert_eq!(label[12], 0);
+        assert_eq!(&label[16..20], &0.0f32.to_le_bytes());
+        assert_eq!(&obj(&sf, 102)[24..36], &[0u8; 12]);
+        for untouched in [101, 103, 104, 106, 203, 206] {
+            assert_eq!(obj(&sf, untouched), obj(&before, untouched), "{untouched}");
+        }
+        assert!(!hide_text_component(&mut sf, 202).unwrap());
+    }
+
+    #[test]
+    fn test_hide_hud_uid_label_absent_or_ambiguous() {
+        let no_ping: Vec<_> = NETWORK_INFO
+            .iter()
+            .copied()
+            .filter(|g| g.1 != "txt_net")
+            .collect();
+        assert!(find_hud_uid_text_components(&hud_file(&no_ping))
+            .unwrap()
+            .is_empty());
+
+        let mut twice = NETWORK_INFO.to_vec();
+        twice.extend(
+            NETWORK_INFO.map(|(go, name, parent)| {
+                (go + 10, name, if parent == 0 { 0 } else { parent + 10 })
+            }),
+        );
+        assert!(find_hud_uid_text_components(&hud_file(&twice)).is_err());
+    }
+
+    #[test]
+    fn test_zero_component_rect_transform_scale_rejects_missing_or_ambiguous_owner() {
+        for owners in [&[9][..], &[5, 5][..]] {
+            let mut sf = rect_scale_file(owners);
+            let before = sf.objects.clone();
+            assert!(zero_component_rect_transform_scale(&mut sf, 77).is_err());
+            assert!(sf
+                .objects
+                .iter()
+                .zip(&before)
+                .all(|(a, b)| a.data == b.data));
+        }
     }
 }

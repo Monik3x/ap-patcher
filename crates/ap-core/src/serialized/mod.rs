@@ -4,6 +4,7 @@ mod texture;
 mod typetree;
 
 pub const CLASS_TEXTURE2D: i32 = 28;
+pub const CLASS_GAME_OBJECT: i32 = 1;
 pub const CLASS_TEXT_ASSET: i32 = 49;
 pub const CLASS_MONO_BEHAVIOUR: i32 = 114;
 pub const CLASS_ASSET_BUNDLE: i32 = 142;
@@ -32,6 +33,7 @@ pub(crate) use text::{patch_packed_startup_csv, patch_sdk_text_asset};
 pub use texture::{apply_bc3_graphic_patch, apply_graphic_patch_in_bundle};
 pub use typetree::{
     apply_full_text_camera_hook, apply_grouped_object_edits, apply_object_field_patch,
-    build_cshotfix_camera_calls_payload, map_typetree_fields, resolve_unique_field,
+    build_cshotfix_camera_calls_payload, find_hud_uid_text_components, hide_text_component,
+    map_typetree_fields, resolve_unique_field, zero_component_rect_transform_scale,
     zero_text_component_alpha, FieldLookup, FieldSpan,
 };
