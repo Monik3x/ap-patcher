@@ -145,12 +145,25 @@ pub fn decode_protected_metadata(
         .map(|&op| handler_path(&insns, dispatch_table[op as usize] as u64, end_rva as u64))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut decoded = Vec::with_capacity(payload_len);
-    for chunk in enc_payload.chunks(64) {
-        let mut block = chunk.to_vec();
-        emulate_metadata_block(&rounds, table256, &mut block)?;
-        decoded.extend_from_slice(&block);
-    }
+    // Blocks are independent, so decode contiguous runs of them on every core.
+    let mut decoded = enc_payload.to_vec();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let run_len = decoded.len().div_ceil(64).div_ceil(threads).max(1) * 64;
+    let rounds = &rounds;
+    std::thread::scope(|s| {
+        let workers: Vec<_> = decoded
+            .chunks_mut(run_len)
+            .map(|run| {
+                s.spawn(move || {
+                    run.chunks_mut(64)
+                        .try_for_each(|block| emulate_metadata_block(rounds, table256, block))
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    })?;
 
     if decoded.len() < 16 || &decoded[0..8] != CODEPHIL_MAGIC {
         return Err(PatchError::Crypto(
