@@ -139,17 +139,16 @@ pub fn decode_protected_metadata(
         *slot = u32::from_le_bytes(table_bytes[i * 4..i * 4 + 4].try_into().unwrap());
     }
 
+    // Handlers branch only through direct `jmp`, so each round's instructions are fixed.
+    let rounds = round_ops
+        .iter()
+        .map(|&op| handler_path(&insns, dispatch_table[op as usize] as u64, end_rva as u64))
+        .collect::<Result<Vec<_>>>()?;
+
     let mut decoded = Vec::with_capacity(payload_len);
     for chunk in enc_payload.chunks(64) {
         let mut block = chunk.to_vec();
-        emulate_metadata_block(
-            &insns,
-            &dispatch_table,
-            end_rva as u64,
-            table256,
-            round_ops,
-            &mut block,
-        )?;
+        emulate_metadata_block(&rounds, table256, &mut block)?;
         decoded.extend_from_slice(&block);
     }
 
@@ -351,12 +350,43 @@ fn write_operand(
     }
 }
 
-fn emulate_metadata_block(
+/// Follow one dispatch handler from `start` to `end_rva`, dropping its direct `jmp`s.
+fn handler_path(
     insns: &HashMap<u64, Instruction>,
-    dispatch_table: &[u32; 256],
+    start: u64,
     end_rva: u64,
+) -> Result<Vec<Instruction>> {
+    let mut path = Vec::new();
+    let mut rip = start;
+    let mut steps = 0usize;
+    while rip != end_rva {
+        steps += 1;
+        if steps > DECODER_MAX_STEPS_PER_ROUND {
+            return Err(PatchError::Crypto(
+                "metadata decoder exceeded 50-instruction round limit".into(),
+            ));
+        }
+        let insn = insns.get(&rip).ok_or_else(|| {
+            PatchError::Crypto(format!("metadata decoder jumped to unmapped RVA 0x{rip:x}"))
+        })?;
+        if insn.mnemonic() == Mnemonic::Jmp {
+            if insn.op_kind(0) != OpKind::NearBranch64 && insn.op_kind(0) != OpKind::NearBranch32 {
+                return Err(PatchError::Crypto(
+                    "indirect branch in metadata decoder".into(),
+                ));
+            }
+            rip = insn.near_branch_target();
+        } else {
+            path.push(*insn);
+            rip = insn.next_ip();
+        }
+    }
+    Ok(path)
+}
+
+fn emulate_metadata_block(
+    rounds: &[Vec<Instruction>],
     table256: &[u8],
-    round_ops: &[u8],
     block: &mut [u8],
 ) -> Result<()> {
     let mut regs = [0u64; REG_COUNT];
@@ -366,169 +396,142 @@ fn emulate_metadata_block(
 
     // Always execute all 64 schedule rounds even for partial tail blocks (`block.len() < 64`);
     // handlers use `R11` (`block.len()`) directly.
-    for &op_idx in round_ops {
-        let mut rip = dispatch_table[op_idx as usize] as u64;
-        let mut steps = 0usize;
-        while rip != end_rva {
-            steps += 1;
-            if steps > DECODER_MAX_STEPS_PER_ROUND {
-                return Err(PatchError::Crypto(
-                    "metadata decoder exceeded 50-instruction round limit".into(),
-                ));
+    for insn in rounds.iter().flatten() {
+        match insn.mnemonic() {
+            Mnemonic::Mov | Mnemonic::Movzx => {
+                let (v, _) = read_operand(&regs, table256, block, insn, 1)?;
+                write_operand(&mut regs, block, insn, 0, v)?;
             }
-            let insn = insns.get(&rip).ok_or_else(|| {
-                PatchError::Crypto(format!("metadata decoder jumped to unmapped RVA 0x{rip:x}"))
-            })?;
-            let next_rip = insn.next_ip();
-            match insn.mnemonic() {
-                Mnemonic::Jmp => {
-                    if insn.op_kind(0) == OpKind::NearBranch64
-                        || insn.op_kind(0) == OpKind::NearBranch32
-                    {
-                        rip = insn.near_branch_target();
-                        continue;
-                    }
+            Mnemonic::Lea => {
+                let addr = eval_mem_addr(&regs, insn)?;
+                write_operand(&mut regs, block, insn, 0, addr)?;
+            }
+            Mnemonic::Xor => {
+                if insn.op_kind(0) == OpKind::Register
+                    && insn.op_kind(1) == OpKind::Register
+                    && insn.op_register(0) == insn.op_register(1)
+                {
+                    write_operand(&mut regs, block, insn, 0, 0)?;
+                } else {
+                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                    write_operand(&mut regs, block, insn, 0, a ^ b)?;
+                }
+            }
+            Mnemonic::Add => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                write_operand(&mut regs, block, insn, 0, a.wrapping_add(b))?;
+            }
+            Mnemonic::Sub => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                write_operand(&mut regs, block, insn, 0, a.wrapping_sub(b))?;
+            }
+            Mnemonic::And => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                write_operand(&mut regs, block, insn, 0, a & b)?;
+            }
+            Mnemonic::Or => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                write_operand(&mut regs, block, insn, 0, a | b)?;
+            }
+            Mnemonic::Shl => {
+                let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                let bits = (w as u32) * 8;
+                let shift = (b as u32) & if bits == 64 { 63 } else { 31 };
+                let res = if shift >= bits {
+                    0
+                } else {
+                    a.wrapping_shl(shift)
+                };
+                write_operand(&mut regs, block, insn, 0, res)?;
+            }
+            Mnemonic::Shr => {
+                let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                let bits = (w as u32) * 8;
+                let shift = (b as u32) & if bits == 64 { 63 } else { 31 };
+                let res = if shift >= bits {
+                    0
+                } else {
+                    a.wrapping_shr(shift)
+                };
+                write_operand(&mut regs, block, insn, 0, res)?;
+            }
+            Mnemonic::Rol => {
+                let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                let res = match w {
+                    1 => (a as u8).rotate_left(b as u32) as u64,
+                    2 => (a as u16).rotate_left(b as u32) as u64,
+                    4 => (a as u32).rotate_left(b as u32) as u64,
+                    8 => a.rotate_left(b as u32),
+                    _ => unreachable!(),
+                };
+                write_operand(&mut regs, block, insn, 0, res)?;
+            }
+            Mnemonic::Ror => {
+                let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
+                let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
+                let res = match w {
+                    1 => (a as u8).rotate_right(b as u32) as u64,
+                    2 => (a as u16).rotate_right(b as u32) as u64,
+                    4 => (a as u32).rotate_right(b as u32) as u64,
+                    8 => a.rotate_right(b as u32),
+                    _ => unreachable!(),
+                };
+                write_operand(&mut regs, block, insn, 0, res)?;
+            }
+            Mnemonic::Inc => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                write_operand(&mut regs, block, insn, 0, a.wrapping_add(1))?;
+            }
+            Mnemonic::Dec => {
+                let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
+                write_operand(&mut regs, block, insn, 0, a.wrapping_sub(1))?;
+            }
+            Mnemonic::Div => {
+                let (divisor, w) = read_operand(&regs, table256, block, insn, 0)?;
+                if divisor == 0 {
                     return Err(PatchError::Crypto(
-                        "indirect branch in metadata decoder".into(),
+                        "division by zero in metadata decoder".into(),
                     ));
                 }
-                Mnemonic::Mov | Mnemonic::Movzx => {
-                    let (v, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    write_operand(&mut regs, block, insn, 0, v)?;
-                }
-                Mnemonic::Lea => {
-                    let addr = eval_mem_addr(&regs, insn)?;
-                    write_operand(&mut regs, block, insn, 0, addr)?;
-                }
-                Mnemonic::Xor => {
-                    if insn.op_kind(0) == OpKind::Register
-                        && insn.op_kind(1) == OpKind::Register
-                        && insn.op_register(0) == insn.op_register(1)
-                    {
-                        write_operand(&mut regs, block, insn, 0, 0)?;
-                    } else {
-                        let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                        let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                        write_operand(&mut regs, block, insn, 0, a ^ b)?;
+                match w {
+                    1 => {
+                        let dividend = regs[0] & 0xffff;
+                        let q = (dividend / divisor) & 0xff;
+                        let r = (dividend % divisor) & 0xff;
+                        regs[0] = (regs[0] & !0xffff) | (r << 8) | q;
                     }
-                }
-                Mnemonic::Add => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    write_operand(&mut regs, block, insn, 0, a.wrapping_add(b))?;
-                }
-                Mnemonic::Sub => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    write_operand(&mut regs, block, insn, 0, a.wrapping_sub(b))?;
-                }
-                Mnemonic::And => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    write_operand(&mut regs, block, insn, 0, a & b)?;
-                }
-                Mnemonic::Or => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    write_operand(&mut regs, block, insn, 0, a | b)?;
-                }
-                Mnemonic::Shl => {
-                    let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    let bits = (w as u32) * 8;
-                    let shift = (b as u32) & if bits == 64 { 63 } else { 31 };
-                    let res = if shift >= bits {
-                        0
-                    } else {
-                        a.wrapping_shl(shift)
-                    };
-                    write_operand(&mut regs, block, insn, 0, res)?;
-                }
-                Mnemonic::Shr => {
-                    let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    let bits = (w as u32) * 8;
-                    let shift = (b as u32) & if bits == 64 { 63 } else { 31 };
-                    let res = if shift >= bits {
-                        0
-                    } else {
-                        a.wrapping_shr(shift)
-                    };
-                    write_operand(&mut regs, block, insn, 0, res)?;
-                }
-                Mnemonic::Rol => {
-                    let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    let res = match w {
-                        1 => (a as u8).rotate_left(b as u32) as u64,
-                        2 => (a as u16).rotate_left(b as u32) as u64,
-                        4 => (a as u32).rotate_left(b as u32) as u64,
-                        8 => a.rotate_left(b as u32),
-                        _ => unreachable!(),
-                    };
-                    write_operand(&mut regs, block, insn, 0, res)?;
-                }
-                Mnemonic::Ror => {
-                    let (a, w) = read_operand(&regs, table256, block, insn, 0)?;
-                    let (b, _) = read_operand(&regs, table256, block, insn, 1)?;
-                    let res = match w {
-                        1 => (a as u8).rotate_right(b as u32) as u64,
-                        2 => (a as u16).rotate_right(b as u32) as u64,
-                        4 => (a as u32).rotate_right(b as u32) as u64,
-                        8 => a.rotate_right(b as u32),
-                        _ => unreachable!(),
-                    };
-                    write_operand(&mut regs, block, insn, 0, res)?;
-                }
-                Mnemonic::Inc => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    write_operand(&mut regs, block, insn, 0, a.wrapping_add(1))?;
-                }
-                Mnemonic::Dec => {
-                    let (a, _) = read_operand(&regs, table256, block, insn, 0)?;
-                    write_operand(&mut regs, block, insn, 0, a.wrapping_sub(1))?;
-                }
-                Mnemonic::Div => {
-                    let (divisor, w) = read_operand(&regs, table256, block, insn, 0)?;
-                    if divisor == 0 {
-                        return Err(PatchError::Crypto(
-                            "division by zero in metadata decoder".into(),
-                        ));
+                    2 => {
+                        let dividend = ((regs[2] & 0xffff) << 16) | (regs[0] & 0xffff);
+                        regs[0] = (regs[0] & !0xffff) | ((dividend / divisor) & 0xffff);
+                        regs[2] = (regs[2] & !0xffff) | ((dividend % divisor) & 0xffff);
                     }
-                    match w {
-                        1 => {
-                            let dividend = regs[0] & 0xffff;
-                            let q = (dividend / divisor) & 0xff;
-                            let r = (dividend % divisor) & 0xff;
-                            regs[0] = (regs[0] & !0xffff) | (r << 8) | q;
-                        }
-                        2 => {
-                            let dividend = ((regs[2] & 0xffff) << 16) | (regs[0] & 0xffff);
-                            regs[0] = (regs[0] & !0xffff) | ((dividend / divisor) & 0xffff);
-                            regs[2] = (regs[2] & !0xffff) | ((dividend % divisor) & 0xffff);
-                        }
-                        4 => {
-                            let dividend =
-                                ((regs[2] & 0xffff_ffff) << 32) | (regs[0] & 0xffff_ffff);
-                            regs[0] = (dividend / divisor) & 0xffff_ffff;
-                            regs[2] = (dividend % divisor) & 0xffff_ffff;
-                        }
-                        8 => {
-                            let dividend = ((regs[2] as u128) << 64) | (regs[0] as u128);
-                            regs[0] = (dividend / (divisor as u128)) as u64;
-                            regs[2] = (dividend % (divisor as u128)) as u64;
-                        }
-                        _ => unreachable!(),
+                    4 => {
+                        let dividend = ((regs[2] & 0xffff_ffff) << 32) | (regs[0] & 0xffff_ffff);
+                        regs[0] = (dividend / divisor) & 0xffff_ffff;
+                        regs[2] = (dividend % divisor) & 0xffff_ffff;
                     }
-                }
-                Mnemonic::Nop => {}
-                other => {
-                    return Err(PatchError::Crypto(format!(
-                        "unsupported x86 mnemonic in metadata decoder: {other:?}"
-                    )));
+                    8 => {
+                        let dividend = ((regs[2] as u128) << 64) | (regs[0] as u128);
+                        regs[0] = (dividend / (divisor as u128)) as u64;
+                        regs[2] = (dividend % (divisor as u128)) as u64;
+                    }
+                    _ => unreachable!(),
                 }
             }
-            rip = next_rip;
+            Mnemonic::Nop => {}
+            other => {
+                return Err(PatchError::Crypto(format!(
+                    "unsupported x86 mnemonic in metadata decoder: {other:?}"
+                )));
+            }
         }
     }
     Ok(())
