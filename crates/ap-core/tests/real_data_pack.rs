@@ -5,20 +5,12 @@ use std::path::PathBuf;
 #[test]
 #[ignore = "requires local .local-re/inputs/english-data.zip and .local-re/upstream/channel.json"]
 fn test_verify_real_downloaded_data_pack() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let zip_path = workspace_root
-        .join(".local-re")
-        .join("inputs")
-        .join("english-data.zip");
-    let channel_path = workspace_root
-        .join(".local-re")
-        .join("upstream")
-        .join("channel.json");
-    let languages_path = workspace_root
-        .join(".local-re")
-        .join("upstream")
-        .join("languages.json");
+    let local_re = std::env::var_os("AP_LOCAL_RE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local-re"));
+    let zip_path = local_re.join("inputs").join("english-data.zip");
+    let channel_path = local_re.join("upstream").join("channel.json");
+    let languages_path = local_re.join("upstream").join("languages.json");
 
     assert!(
         zip_path.is_file(),

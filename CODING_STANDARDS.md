@@ -22,7 +22,7 @@ Keep domain logic separated by responsibility instead of regrowing monolithic fi
 
 ## Tests and verification
 
-- Run `python tools/check.py` before committing. It runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and the ignored `real_data_pack` test when `.local-re/inputs/english-data.zip` exists.
+- Run `python tools/check.py` before committing. It runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and the ignored `real_data_pack` test when `.local-re/inputs/english-data.zip` exists (a linked worktree uses the main checkout's `.local-re/`).
 - Test contracts at their owner boundary: binary invariants in `ap-core`, headless state transitions in `crates/ap-gui/src/state.rs`, CLI inspection helpers in `crates/ap-cli/src/inspect.rs`, and real-client flows via `tools/verify_client.py --full` against an isolated fixture with a `--release` binary.
 
 ## Releases
