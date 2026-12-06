@@ -2,6 +2,14 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- **Launcher companion mode (`--attach`, `--watch`).** `ap-patch-gui` can now dock a 44-DIP companion bar directly above the official Yostar launcher (`AZUPRO_JP_Gamelauncher.exe`) without modifying launcher or game files. It tracks launcher drags, focus shifts, and minimize events through WinEvents, hides automatically when the launcher minimizes or `AzurPromiliaJP.exe` takes focus, expands in place to the full UI when needed, and supports an optional low-overhead Windows sign-in watcher (`HKCU\...\Run`, `--watch`) plus opt-in automatic patching on stock installs.
+- **GitHub Releases self-updater.** Added `ap-patch self-update [--check]` and in-app update controls in the GUI. Releases are fetched from `Monik3x/ap-patcher` (falling back to the release redirect URL if the GitHub API is rate-limited), verified against the published `.sha256` before extraction, and swapped atomically under a per-install lock with rollback and startup cleanup.
+- **Persisted GUI preferences and one-click Sync & Patch.** Game folder, detected launcher path, resolved pack/overlay paths, translation source, language, mods, and automation toggles now save to `%LOCALAPPDATA%\ap-patcher\prefs.json`. The companion bar offers one-click **Sync & Patch** / **Sync & Reapply** that refreshes the base pack and managed overlays before applying.
+
 ## [0.8.3] - 2026-12-06
 
 ### Fixed
