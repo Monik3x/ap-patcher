@@ -10,6 +10,7 @@ pub const HTTPCACHE_VERSION: u32 = 3;
 /// BestHTTP cache index filename.
 pub const HTTPCACHE_LIBRARY_FILENAME: &str = "Library";
 pub const HTTPCACHE_LIBRARY_BACKUP_FILENAME: &str = "Library.ap_backup";
+pub const HTTPCACHE_LOCK_FILENAME: &str = "Library.ap_lock";
 
 /// BestHTTP `HTTPCache` v3 binary index entry (exact layout reverse-engineered from `news_httpcache`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,12 +522,53 @@ fn index_entries_match_disk(user_cache_root: &Path, idx: &HttpCacheIndex) -> boo
     true
 }
 
+/// OS-owned exclusive lock on `<user_cache_root>/Library.ap_lock`, held by both publication and
+/// recovery so recovery can never validate `Library` and then delete a `Library.ap_backup` that a
+/// concurrent publisher wrote in between. Released by the OS if the holder dies.
+pub struct HttpCacheLock {
+    _file: fs::File,
+}
+
+impl HttpCacheLock {
+    pub fn acquire(user_cache_root: &Path) -> Result<Self> {
+        fs::create_dir_all(user_cache_root)?;
+        let path = user_cache_root.join(HTTPCACHE_LOCK_FILENAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.try_lock().map_err(|_| {
+            PatchError::News(format!(
+                "another news cache update is active (lock held on: {})",
+                path.display()
+            ))
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Recover a torn, unreadable, or inconsistent `<user_cache_root>/Library` from
 /// `<user_cache_root>/Library.ap_backup` (left if a process was killed mid-update of an existing
 /// index). Even if a damaged `Library` still parses structurally, any entry whose response file
 /// is missing or disagrees with the index's `body_length`/`etag`/`last_modified` triggers
 /// recovery from `Library.ap_backup`. Returns `Ok(true)` if recovery was performed.
 pub fn recover_http_cache_library(user_cache_root: &Path) -> Result<bool> {
+    if !user_cache_root
+        .join(HTTPCACHE_LIBRARY_BACKUP_FILENAME)
+        .is_file()
+    {
+        return Ok(false);
+    }
+    let lock = HttpCacheLock::acquire(user_cache_root)?;
+    recover_http_cache_library_locked(user_cache_root, &lock)
+}
+
+fn recover_http_cache_library_locked(
+    user_cache_root: &Path,
+    _lock: &HttpCacheLock,
+) -> Result<bool> {
     let library_path = user_cache_root.join(HTTPCACHE_LIBRARY_FILENAME);
     let backup_path = user_cache_root.join(HTTPCACHE_LIBRARY_BACKUP_FILENAME);
     if !backup_path.is_file() {
@@ -536,6 +578,7 @@ pub fn recover_http_cache_library(user_cache_root: &Path) -> Result<bool> {
         if let Ok(bytes) = fs::read(&library_path) {
             if let Ok(parsed_live) = HttpCacheIndex::parse(&bytes) {
                 if index_entries_match_disk(user_cache_root, &parsed_live) {
+                    let _ = fs::remove_file(&backup_path);
                     return Ok(false);
                 }
             }
@@ -560,6 +603,17 @@ pub fn write_news_to_http_cache(
     write_news_to_http_cache_inner(user_cache_root, articles, || {}, || Ok(()))
 }
 
+/// Validate that a news article body length fits in the signed 32-bit `Library` field without
+/// truncating or wrapping negative.
+pub fn checked_news_body_length(len: usize) -> Result<i32> {
+    i32::try_from(len).map_err(|_| {
+        PatchError::News(format!(
+            "news article body length {len} exceeds i32::MAX ({})",
+            i32::MAX
+        ))
+    })
+}
+
 fn write_news_to_http_cache_inner<F, G>(
     user_cache_root: &Path,
     articles: &[PreparedNewsArticle],
@@ -576,7 +630,7 @@ where
 
     // 1. Validate uniqueness and build EVERY serialized HTTP/1.1 response in memory before disk I/O.
     let mut batch_urls = HashSet::with_capacity(articles.len());
-    let mut built_responses: Vec<(&PreparedNewsArticle, Vec<u8>)> =
+    let mut built_responses: Vec<(&PreparedNewsArticle, i32, Vec<u8>)> =
         Vec::with_capacity(articles.len());
     for art in articles {
         if !batch_urls.insert(art.url.as_str()) {
@@ -585,17 +639,19 @@ where
                 art.url
             )));
         }
+        let body_len = checked_news_body_length(art.body.len())?;
         let resp_bytes = build_cached_http_response(&art.body, &art.etag, &art.last_modified)?;
-        built_responses.push((art, resp_bytes));
+        built_responses.push((art, body_len, resp_bytes));
     }
 
     let library_path = user_cache_root.join(HTTPCACHE_LIBRARY_FILENAME);
     let backup_lib_path = user_cache_root.join(HTTPCACHE_LIBRARY_BACKUP_FILENAME);
     let cache_dir = user_cache_root.join("HTTPCache");
     fs::create_dir_all(&cache_dir)?;
+    let lock = HttpCacheLock::acquire(user_cache_root)?;
 
     // Heal any torn `Library` left by an interrupted prior write before reading initial state.
-    let _ = recover_http_cache_library(user_cache_root)?;
+    let _ = recover_http_cache_library_locked(user_cache_root, &lock)?;
 
     let (initial_lib_sha, mut idx) = if library_path.is_file() {
         let bytes = fs::read(&library_path)?;
@@ -615,7 +671,7 @@ where
     // Pre-check resulting entry count against parser limit before creating any files.
     let new_url_count = built_responses
         .iter()
-        .filter(|(art, _)| !idx.entries.iter().any(|e| e.url == art.url))
+        .filter(|(art, _, _)| !idx.entries.iter().any(|e| e.url == art.url))
         .count();
     if idx.entries.len().saturating_add(new_url_count) > 100_000 {
         return Err(PatchError::News(format!(
@@ -634,7 +690,7 @@ where
         .unwrap_or(0)
         .saturating_add(1);
     let mut created_paths = Vec::with_capacity(built_responses.len());
-    let mut staged_entries: Vec<(&PreparedNewsArticle, u64)> =
+    let mut staged_entries: Vec<(&PreparedNewsArticle, i32, u64)> =
         Vec::with_capacity(built_responses.len());
     let mut superseded_ids: Vec<u64> = Vec::new();
 
@@ -644,7 +700,7 @@ where
         }
     };
 
-    for (art, resp_bytes) in built_responses {
+    for (art, body_len, resp_bytes) in built_responses {
         let mut reserved: Option<(u64, std::path::PathBuf, fs::File)> = None;
         for _ in 0..10_000 {
             let candidate = next_candidate;
@@ -688,13 +744,13 @@ where
         if let Some(old_id) = idx.upsert_with_mapped_name(
             &art.url,
             mapped,
-            art.body.len() as i32,
+            body_len,
             art.etag.trim(),
             art.last_modified.trim(),
         ) {
             superseded_ids.push(old_id);
         }
-        staged_entries.push((art, mapped));
+        staged_entries.push((art, body_len, mapped));
     }
 
     // 3. Serialize and round-trip validate the candidate `Library` BEFORE staging or publishing!
@@ -805,11 +861,11 @@ where
 
     // 6. Full readback verification of both `<root>/Library` and `<root>/HTTPCache/<HEX>`.
     let verified = HttpCacheIndex::parse(&fs::read(&library_path)?)?;
-    for (art, mapped) in &staged_entries {
+    for (art, body_len, mapped) in &staged_entries {
         let found = verified.entries.iter().find(|e| {
             e.url == art.url
                 && e.mapped_name == *mapped
-                && e.body_length == art.body.len() as i32
+                && e.body_length == *body_len
                 && e.etag == art.etag.trim()
                 && e.last_modified == art.last_modified.trim()
         });
@@ -1338,5 +1394,58 @@ mod tests {
             fs::read(trunc_dir.path().join(HTTPCACHE_LIBRARY_FILENAME)).unwrap(),
             orig_lib_bytes
         );
+    }
+
+    /// Recovery running while a publisher holds `Library.ap_backup` mid-write must not
+    /// validate the half-written `Library` or unlink the publisher's backup.
+    #[test]
+    fn recovery_is_serialized_with_publication_by_the_cache_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let backup = root.join(HTTPCACHE_LIBRARY_BACKUP_FILENAME);
+        let original = PreparedNewsArticle {
+            url: "https://example.test/news/lock".into(),
+            body: b"ORIGINAL_LONGER_BODY".to_vec(),
+            etag: "\"original-etag\"".into(),
+            last_modified: String::new(),
+        };
+        write_news_to_http_cache(root, std::slice::from_ref(&original)).unwrap();
+        let original_lib = fs::read(root.join(HTTPCACHE_LIBRARY_FILENAME)).unwrap();
+        let update = PreparedNewsArticle {
+            body: b"NEW".to_vec(),
+            etag: "\"n\"".into(),
+            ..original.clone()
+        };
+
+        let mut recovery_during_publish = None;
+        write_news_to_http_cache_inner(
+            root,
+            std::slice::from_ref(&update),
+            || {},
+            || {
+                let backup_before = fs::read(&backup).unwrap();
+                assert_eq!(backup_before, original_lib);
+                recovery_during_publish = Some(recover_http_cache_library(root));
+                assert_eq!(fs::read(&backup).unwrap(), backup_before);
+                // A second publisher is excluded too.
+                assert!(write_news_to_http_cache(root, std::slice::from_ref(&original)).is_err());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let err = recovery_during_publish.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("news cache update is active"),
+            "{err}"
+        );
+        assert!(!backup.exists());
+
+        // Once the publisher's lock is released, recovery runs normally.
+        let held = HttpCacheLock::acquire(root).unwrap();
+        assert!(HttpCacheLock::acquire(root).is_err());
+        drop(held);
+        fs::write(&backup, &original_lib).unwrap();
+        assert!(!recover_http_cache_library(root).unwrap());
+        assert!(!backup.exists());
     }
 }
