@@ -89,6 +89,7 @@ Implemented in `yooasset.rs`.
 Implemented in `unityfs.rs` and `codec.rs`.
 
 - Standard UnityFS header, blocks info, and directory nodes, with uncompressed, LZ4/LZ4HC, and LZMA blocks.
+- Every block must lie between the header and the end of the block data, which stops before a trailing blocks-info section (`flags & 0x80`). All block ranges are checked before any block is decompressed. A block may not declare more output than 255× (LZ4) or 16,384× (LZMA) its compressed size, and the LZMA decoder never allocates a dictionary over 64 MiB.
 - **UnityCN** (`flags & 0x1400 != 0`): 70-byte (`0x46`) header. `hdr[0x25..0x35] XOR AES-128-ECB(key, hdr[0x35..0x45])` must match `#$manjuuunity*!@`, and `hdr[0x04..0x14] XOR AES-128-ECB(key, hdr[0x14..0x24])` unpacks into 32 nibbles: a 16-nibble decryption S-box permutation followed by a 16-nibble 4×4 transposed key matrix.
 - **LZ4 block cipher**: `token_idx` starts at `block_index`. Each LZ4 sequence transforms its control byte using `token_idx`, increments `token_idx` by 1, then initializes `sub_idx = token_idx` and advances `sub_idx` across that sequence's extended literal-length bytes, 2-byte match offset, and extended match-length bytes without feeding back into `token_idx`. Raw literal bytes and untouched bundles are returned byte-for-byte without re-encoding.
 - **Launcher size check**: the Yostar launcher's `LocalGameStartCheck` compares on-disk sizes with `manifest.json` for `resources.assets`, `boot.config`, and every `StreamingAssets/.res/` archive. Any mismatch triggers a repair. To keep sizes exact:
@@ -103,6 +104,7 @@ Implemented in `serialized/`.
 
 - TypeTree node string offsets (`0x80000000` common-string references) and the raw string buffer are preserved verbatim on serialization.
 - Ambiguous TypeTree field paths are rejected.
+- Object slots must not overlap. This is checked before any object payload is copied.
 - `static_ui` targets resolve through class-142 `AssetBundle.m_Container` (case-insensitive asset path, `m_FileID == 0`).
 - `StaticText` stores aligned name and version strings after its 28-byte MonoBehaviour header, then a list of aligned key/value pairs. When the path hash isn't in the catalog, row IDs and Japanese source digests must identify a single catalog namespace.
 - A community overlay entry must match the Japanese source digest and, when given, the digest of the English reference. Outdated entries fall back to the current English text.
@@ -118,9 +120,10 @@ Implemented in `news.rs`, `settings.rs`, and `tx.rs`.
   - The index at `<root>\Library` holds a `u32 LE` version (`3`), an `i64 LE` timestamp, a `u32 LE` entry count, and varint-prefixed URL records (`body_length`, `mapped_name`, `etag`, `last_modified`).
   - Each response lives at `<root>\HTTPCache\<MAPPED_NAME_UPPER_HEX>` (ID `10` → `HTTPCache\A`) as a complete `HTTP/1.1 200 OK` response with validators and a UTF-8 HTML body.
   - Updates validate the whole batch first, allocate new mapped IDs so existing responses survive a failure, publish `Library` atomically, and read everything back.
+  - Publishing and recovery from `Library.ap_backup` both hold an exclusive OS lock on `<root>\Library.ap_lock`, so recovery can't remove a backup that a concurrent update just wrote.
 - **DX11 async shaders**: `boot.config` is replaced transactionally, preserving its exact original byte length on apply and restoring its original bytes (or absence) across restore and recovery.
 - **Disable TAA**: reads the active `lastUid` on every apply, records the original `setting_{uid}_36_h...` and `setting_{uid}_42_h...` values in the journal before writing `HKCU\Software\YostarJP\AzurPromiliaJP`, then writes `"1\0"` (`REG_BINARY`, XOR + Base64).
-- **Transactions**: an exclusive OS lock on `.ap-patcher.lock` (released by the OS if the process dies). Reused `<sha>.bak` backups are verified by SHA-256 before any write. `gameplay-transaction.json` records `originally_absent`, `original_sha256`, `pre_tx_sha256`, and `patched_sha256` for every file, plus TAA backups. Files are replaced with `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. The receipt and journal stay until both file and settings restoration succeed.
+- **Transactions**: an exclusive OS lock on `.ap-patcher.lock` (released by the OS if the process dies). Reused `<sha>.bak` backups are verified by SHA-256 before any write. Target paths have one accepted spelling: `.`, empty, `:`, and trailing dot or space segments are rejected, and duplicates are matched case-insensitively on Windows. `originals/` and every `.bak` inside it must be real files and directories inside the state directory, not links or junctions. `gameplay-transaction.json` records `originally_absent`, `original_sha256`, `pre_tx_sha256`, and `patched_sha256` for every file, plus TAA backups. Files are replaced with `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. The receipt and journal stay until both file and settings restoration succeed.
 
 ## 9. External translation packs (`ap-external-source-v1`)
 
