@@ -75,7 +75,12 @@ pub enum OverlaySelection {
 pub enum WorkerMsg {
     Status(Result<Box<InstallSummary>, String>),
     StatusDone,
-    Health(Result<Box<HealthSnapshot>, String>),
+    /// `generation` is the `folder_generation()` the check was started under; a report for an
+    /// earlier folder selection is dropped.
+    Health {
+        generation: u64,
+        result: Result<Box<HealthSnapshot>, String>,
+    },
     Progress {
         fraction: Option<f32>,
         detail: String,
@@ -215,6 +220,7 @@ pub struct AppState {
     acknowledged_drift: Option<BuildDrift>,
     status_pending: bool,
     refreshing_status: bool,
+    folder_generation: u64,
     pub data_zip: String,
     pub selected_source: TranslationSourceId,
     pub selected_language: String,
@@ -312,6 +318,7 @@ impl AppState {
             acknowledged_drift: None,
             status_pending: valid_game_dir,
             refreshing_status: false,
+            folder_generation: 0,
             data_zip,
             selected_source: TranslationSourceId::Lani27,
             selected_language: "en".into(),
@@ -351,7 +358,13 @@ impl AppState {
         self.log_text.push_str(msg.as_ref());
     }
 
+    /// Incremented by every folder selection; workers tag folder-specific results with it.
+    pub fn folder_generation(&self) -> u64 {
+        self.folder_generation
+    }
+
     pub fn refresh_valid_game_dir(&mut self) {
+        self.folder_generation = self.folder_generation.wrapping_add(1);
         self.summary = None;
         self.health = None;
         self.build_notice = None;
@@ -382,6 +395,7 @@ impl AppState {
         } else {
             status
         };
+        self.update_build_notice();
     }
 
     pub fn inspection(&self) -> Option<&CoreStatus> {
@@ -408,9 +422,8 @@ impl AppState {
         }
         match self.inspection().map(|s| &s.build_drift) {
             Some(drift @ BuildDrift::GameUpdated { .. }) => {
-                if self.acknowledged_drift.as_ref() != Some(drift) {
-                    self.build_notice = Some(drift.clone());
-                }
+                self.build_notice =
+                    (self.acknowledged_drift.as_ref() != Some(drift)).then(|| drift.clone());
             }
             Some(BuildDrift::Stock | BuildDrift::Aligned) => {
                 self.build_notice = None;
@@ -723,13 +736,15 @@ impl AppState {
                     }
                     self.summary = Some(result);
                     self.refresh_install_status();
-                    self.update_build_notice();
                 }
                 WorkerMsg::StatusDone => {
                     self.refreshing_status = false;
                     should_close |= self.closing && !self.is_busy();
                 }
-                WorkerMsg::Health(result) => {
+                WorkerMsg::Health { generation, result } => {
+                    if generation != self.folder_generation || !self.valid_game_dir {
+                        continue;
+                    }
                     self.health = Some(result);
                     self.refresh_install_status();
                 }
@@ -1134,11 +1149,15 @@ mod tests {
             detail: None,
         });
         let tx = state.sender();
+        let generation = state.folder_generation();
         let publish = |report| {
-            tx.send(WorkerMsg::Health(Ok(Box::new(HealthSnapshot {
-                report,
-                purge_plan: Ok(vec!["broken.r".into()]),
-            }))))
+            tx.send(WorkerMsg::Health {
+                generation,
+                result: Ok(Box::new(HealthSnapshot {
+                    report,
+                    purge_plan: Ok(vec!["broken.r".into()]),
+                })),
+            })
             .unwrap()
         };
         publish(report.clone());
@@ -1210,6 +1229,13 @@ mod tests {
         publish(&mut state, update("static_package"));
         assert_eq!(state.build_notice, Some(update("static_package")));
 
+        // Switching back to the already-acknowledged drift must clear the stale unacknowledged notice.
+        publish(&mut state, update("default_package"));
+        assert!(
+            state.build_notice.is_none(),
+            "returning to an already-acknowledged drift must clear stale build_notice"
+        );
+
         publish(&mut state, BuildDrift::Stock);
         assert!(
             state.build_notice.is_none(),
@@ -1251,6 +1277,62 @@ mod tests {
         assert!(
             state.build_notice.is_none(),
             "interrupted install must not show update modal pointing to disabled Retire action"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn health_from_previous_folder_selection_is_discarded() {
+        let dir = std::env::temp_dir().join(format!("ap-gui-health-gen-{}", std::process::id()));
+        for root in [&dir, &dir.join("second")] {
+            std::fs::create_dir_all(root.join("AzurPromiliaJP_Data")).unwrap();
+            std::fs::write(root.join("GameAssembly.dll"), b"stub").unwrap();
+        }
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        let report = |root: &Path| HealthSnapshot {
+            report: InstallHealthReport {
+                game_root: root.to_path_buf(),
+                valid_game_layout: true,
+                overall: OverallHealth::AttentionNeeded,
+                assembly_sha256: None,
+                interrupted_transaction: false,
+                repair_journal_present: false,
+                build_drift: BuildDrift::Stock,
+                manifest_diff: None,
+                manifest_diff_error: None,
+                receipt: None,
+                packages: vec![],
+            },
+            purge_plan: Ok(vec![]),
+        };
+
+        assert!(state.begin_health_check());
+        let first_generation = state.folder_generation();
+        state.game_dir = dir.join("second").display().to_string();
+        state.refresh_valid_game_dir();
+        assert!(state.valid_game_dir);
+        let tx = state.sender();
+        tx.send(WorkerMsg::Health {
+            generation: first_generation,
+            result: Ok(Box::new(report(&dir))),
+        })
+        .unwrap();
+        drop(DoneGuard::new(tx.clone(), NoopRepaint));
+        state.drain_messages();
+        assert!(state.health.is_none(), "stale health report was accepted");
+        assert_ne!(state.install_status, InstallStatus::RepairNeeded);
+
+        assert!(state.begin_health_check());
+        tx.send(WorkerMsg::Health {
+            generation: state.folder_generation(),
+            result: Ok(Box::new(report(&dir.join("second")))),
+        })
+        .unwrap();
+        drop(DoneGuard::new(tx.clone(), NoopRepaint));
+        state.drain_messages();
+        assert_eq!(
+            state.health_snapshot().unwrap().report.game_root,
+            dir.join("second")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

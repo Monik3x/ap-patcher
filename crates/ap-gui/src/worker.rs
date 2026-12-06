@@ -558,6 +558,7 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
         None
     };
     let game = PathBuf::from(state.game_dir.trim());
+    let generation = state.folder_generation();
     let started = if action == DiagnosticAction::Check {
         state.begin_health_check()
     } else {
@@ -611,7 +612,7 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
             Err(e) => format!("Health check failed: {e}"),
         };
         send_msg(&tx, &ctx, WorkerMsg::Log(line));
-        send_msg(&tx, &ctx, WorkerMsg::Health(result));
+        send_msg(&tx, &ctx, WorkerMsg::Health { generation, result });
     });
 }
 
