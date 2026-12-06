@@ -570,17 +570,34 @@ impl UnityFsBundle {
             stream.extend_from_slice(&chunk);
         }
 
-        let mut nodes = Vec::with_capacity(node_count);
-        for (offset, size, nflags, path) in node_meta {
-            if offset
-                .checked_add(size)
-                .is_none_or(|end| end > stream.len())
-            {
+        let mut node_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(node_count);
+        for (idx, (offset, size, _, path)) in node_meta.iter().enumerate() {
+            let end = offset.checked_add(*size).ok_or_else(|| {
+                PatchError::Format(format!(
+                    "UnityFS node '{path}' ({offset}+{size}) exceeds stream ({})",
+                    stream.len()
+                ))
+            })?;
+            if end > stream.len() {
                 return Err(PatchError::Format(format!(
                     "UnityFS node '{path}' ({offset}+{size}) exceeds stream ({})",
                     stream.len()
                 )));
             }
+            if *size > 0 {
+                node_spans.push((*offset, end, idx));
+            }
+        }
+        node_spans.sort_unstable();
+        if let Some(pair) = node_spans.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(PatchError::Format(format!(
+                "UnityFS nodes '{}' and '{}' overlap",
+                node_meta[pair[0].2].3, node_meta[pair[1].2].3
+            )));
+        }
+
+        let mut nodes = Vec::with_capacity(node_count);
+        for (offset, size, nflags, path) in node_meta {
             nodes.push(UnityFsNode {
                 path,
                 flags: nflags,

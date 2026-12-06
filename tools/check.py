@@ -22,7 +22,7 @@ def run_step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> N
 def local_re_dir() -> Path:
     """`.local-re/` is gitignored, so a linked worktree uses the main checkout's copy."""
     own = ROOT / ".local-re"
-    if own.is_dir():
+    if (own / "inputs" / "english-data.zip").is_file():
         return own
     common_dir = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],

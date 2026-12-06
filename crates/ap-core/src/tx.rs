@@ -283,7 +283,7 @@ impl TransactionManager {
     /// Validate that `backup_name` is a single filename under `self.originals_dir()`, and that
     /// neither `originals/` nor an existing snapshot is a symlink or reparse point resolving
     /// outside `state_dir`.
-    fn resolve_backup_path(&self, backup_name: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve_backup_path(&self, backup_name: &str) -> Result<PathBuf> {
         if backup_name.is_empty()
             || backup_name.contains('\0')
             || backup_name.contains('/')
@@ -888,10 +888,17 @@ impl TransactionManager {
         }
 
         let mut plan: Vec<PlannedAction<'_>> = Vec::with_capacity(files.len());
+        let mut seen_targets: HashSet<String> = HashSet::with_capacity(files.len());
         let mut verified_backups: HashMap<String, String> = HashMap::new();
 
         for rec in files {
-            let (_, target_path) = self.resolve_game_path(&rec.relative_path)?;
+            let (norm, target_path) = self.resolve_game_path(&rec.relative_path)?;
+            if !seen_targets.insert(path_identity(&norm)) {
+                return Err(PatchError::Recovery(format!(
+                    "duplicate target '{}' in restore list",
+                    rec.relative_path
+                )));
+            }
 
             if rec.originally_absent {
                 if !target_path.is_file() {
@@ -1497,6 +1504,9 @@ mod tests {
             .unwrap();
         // `c.bin` still expects its own original digest but now names `a.bin`'s snapshot.
         receipt.files[2].backup_name = receipt.files[0].backup_name.clone();
+        receipt.assembly_sha256 = Some(sha256_hex(b"OLD_ASM"));
+        fs::write(game.join("GameAssembly.dll"), b"NEW_ASM").unwrap();
+        fs::create_dir_all(game.join("AzurPromiliaJP_Data")).unwrap();
         write_atomic(
             &tx.receipt_path(),
             &serde_json::to_vec_pretty(&receipt).unwrap(),
@@ -1510,6 +1520,22 @@ mod tests {
         )
         .unwrap();
         assert!(health.receipt.unwrap().backup_errors > 0);
+
+        let retire = crate::repair::repair_cache_with_prefs::<crate::settings::MemoryPrefsStore>(
+            &game,
+            &state,
+            crate::repair::CacheRepairOptions {
+                purge_unhealable: false,
+                retire_stale_receipt: true,
+                dry_run: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            !retire.receipt_cleanup.unresolved.is_empty(),
+            "stale-receipt retirement must detect conflicting expected digests on shared backup"
+        );
 
         assert!(tx.restore_from_receipt().is_err());
         for (name, bytes) in [

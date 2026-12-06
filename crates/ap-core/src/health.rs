@@ -309,7 +309,7 @@ impl DonorIndex {
             return idx;
         };
 
-        let originals_dir = state_dir.join("originals");
+        let tx = TransactionManager::new(game_root, state_dir);
         let mut verified_pack_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
         // 1. Primary path: explicit `patched_slices` stored in the receipt (works even when the
@@ -324,7 +324,7 @@ impl DonorIndex {
             for slice in pkg_slices {
                 let Some(source_path) = resolve_verified_donor_pack(
                     game_root,
-                    &originals_dir,
+                    &tx,
                     &slice.pack_relative_path,
                     &slice.original_pack_sha256,
                     &mut verified_pack_cache,
@@ -363,7 +363,9 @@ impl DonorIndex {
         let manifest_role = format!("manifest_{package}");
         for rec in &receipt.files {
             if rec.role == manifest_role && !rec.originally_absent && !rec.backup_name.is_empty() {
-                let bak_path = originals_dir.join(&rec.backup_name);
+                let Ok(bak_path) = tx.resolve_backup_path(&rec.backup_name) else {
+                    continue;
+                };
                 if verify_file_sha_cached(&bak_path, &rec.original_sha256, &mut verified_pack_cache)
                 {
                     if let Ok(raw) = fs::read(&bak_path) {
@@ -403,7 +405,9 @@ impl DonorIndex {
             {
                 continue;
             }
-            let bak_path = originals_dir.join(&rec.backup_name);
+            let Ok(bak_path) = tx.resolve_backup_path(&rec.backup_name) else {
+                continue;
+            };
             if !verify_file_sha_cached(&bak_path, &rec.original_sha256, &mut verified_pack_cache) {
                 continue;
             }
@@ -511,14 +515,15 @@ fn verify_file_sha_cached(
 
 fn resolve_verified_donor_pack(
     game_root: &Path,
-    originals_dir: &Path,
+    tx: &TransactionManager,
     pack_rel: &str,
     expected_sha: &str,
     cache: &mut HashMap<PathBuf, Option<String>>,
 ) -> Option<PathBuf> {
-    let bak = originals_dir.join(format!("{expected_sha}.bak"));
-    if bak.is_file() && verify_file_sha_cached(&bak, expected_sha, cache) {
-        return Some(bak);
+    if let Ok(bak) = tx.resolve_backup_path(&format!("{expected_sha}.bak")) {
+        if bak.is_file() && verify_file_sha_cached(&bak, expected_sha, cache) {
+            return Some(bak);
+        }
     }
     let live = game_root.join(pack_rel);
     if live.is_file() && verify_file_sha_cached(&live, expected_sha, cache) {
@@ -697,7 +702,7 @@ fn verify_receipt_health(
     state_dir: &Path,
     receipt: &InstallReceipt,
 ) -> ReceiptHealthReport {
-    let originals_dir = state_dir.join("originals");
+    let tx = TransactionManager::new(game_root, state_dir);
     let mut backup_digests: HashMap<String, Option<String>> = HashMap::new();
 
     let mut matched_patched = 0usize;
@@ -715,8 +720,10 @@ fn verify_receipt_health(
             backup_digests
                 .entry(rec.backup_name.clone())
                 .or_insert_with(|| {
-                    let bak_path = originals_dir.join(&rec.backup_name);
-                    file_size_and_sha256(&bak_path).ok().map(|(_, sha)| sha)
+                    tx.resolve_backup_path(&rec.backup_name)
+                        .ok()
+                        .and_then(|bak_path| file_size_and_sha256(&bak_path).ok())
+                        .map(|(_, sha)| sha)
                 })
                 .as_deref()
                 == Some(rec.original_sha256.as_str())

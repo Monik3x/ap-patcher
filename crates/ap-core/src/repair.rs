@@ -163,26 +163,31 @@ pub(crate) fn recover_interrupted_cache_repair_locked(
         backup_path: PathBuf,
     }
     let mut plan: Vec<PlannedRecovery<'_>> = Vec::new();
-    let mut verified_backups: HashSet<String> = HashSet::new();
+    let mut backup_digests: HashMap<String, String> = HashMap::new();
 
     for entry in &journal.entries {
         let target_path = verify_contained_cache_path(game_root, &entry.relative_path, false)?;
 
         let bak = backups_dir.join(&entry.pre_repair_backup_name);
-        if verified_backups.insert(entry.pre_repair_backup_name.clone()) {
-            let (_, bak_sha) = file_size_and_sha256(&bak).map_err(|_| {
-                PatchError::Recovery(format!(
-                    "cache repair backup '{}' for '{}' is missing",
-                    entry.pre_repair_backup_name, entry.relative_path
-                ))
-            })?;
-            if bak_sha != entry.pre_repair_sha256 {
-                return Err(PatchError::ChecksumMismatch {
-                    target: format!("cache repair backup {}", entry.pre_repair_backup_name),
-                    expected: entry.pre_repair_sha256.clone(),
-                    actual: bak_sha,
-                });
+        let bak_sha = match backup_digests.get(&entry.pre_repair_backup_name) {
+            Some(sha) => sha.clone(),
+            None => {
+                let (_, sha) = file_size_and_sha256(&bak).map_err(|_| {
+                    PatchError::Recovery(format!(
+                        "cache repair backup '{}' for '{}' is missing",
+                        entry.pre_repair_backup_name, entry.relative_path
+                    ))
+                })?;
+                backup_digests.insert(entry.pre_repair_backup_name.clone(), sha.clone());
+                sha
             }
+        };
+        if bak_sha != entry.pre_repair_sha256 {
+            return Err(PatchError::ChecksumMismatch {
+                target: format!("cache repair backup {}", entry.pre_repair_backup_name),
+                expected: entry.pre_repair_sha256.clone(),
+                actual: bak_sha,
+            });
         }
 
         if target_path.is_file() {
@@ -788,8 +793,7 @@ fn plan_stale_receipt_cleanup<'a>(
         });
     };
 
-    let originals_dir = tx.originals_dir();
-    let mut verified_backups: HashSet<String> = HashSet::new();
+    let mut backup_digests: HashMap<String, Option<String>> = HashMap::new();
     let mut actions: Vec<ReceiptCleanupAction<'a>> = Vec::new();
 
     for rec in &receipt.files {
@@ -867,18 +871,24 @@ fn plan_stale_receipt_cleanup<'a>(
             }
         };
 
-        let backup_path = originals_dir.join(&rec.backup_name);
-        if verified_backups.insert(rec.backup_name.clone()) {
-            let ok = file_size_and_sha256(&backup_path)
-                .map(|(_, s)| s == rec.original_sha256)
-                .unwrap_or(false);
-            if !ok {
-                rep.unresolved.push(format!(
-                    "{} (backup snapshot '{}' missing or corrupt)",
-                    rec.relative_path, rec.backup_name
-                ));
+        let backup_path = match tx.resolve_backup_path(&rec.backup_name) {
+            Ok(p) => p,
+            Err(e) => {
+                rep.unresolved.push(format!("{} ({e})", rec.relative_path));
                 continue;
             }
+        };
+        let backup_ok = backup_digests
+            .entry(rec.backup_name.clone())
+            .or_insert_with(|| file_size_and_sha256(&backup_path).ok().map(|(_, s)| s))
+            .as_deref()
+            == Some(rec.original_sha256.as_str());
+        if !backup_ok {
+            rep.unresolved.push(format!(
+                "{} (backup snapshot '{}' missing or corrupt)",
+                rec.relative_path, rec.backup_name
+            ));
+            continue;
         }
         actions.push(ReceiptCleanupAction::RestoreOriginal {
             target_path: safe_target,

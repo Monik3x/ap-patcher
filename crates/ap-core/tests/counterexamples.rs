@@ -347,6 +347,31 @@ fn unityfs_block_shorter_than_declared_is_rejected_before_rebuild() {
     panic!("parse accepted a 10-byte block declared as 100 bytes; rebuild gave {rebuilt:?}");
 }
 
+#[test]
+fn unityfs_overlapping_nodes_are_rejected_before_copying() {
+    let payload = vec![b'X'; 64];
+    let nodes: Vec<RawNode<'_>> = (0..16)
+        .map(|_| RawNode {
+            offset: 0,
+            size: 64,
+            path: "CAB-dup",
+        })
+        .collect();
+    let bundle = raw_unityfs(
+        1,
+        &[RawBlock {
+            uncompressed_size: payload.len() as u32,
+            compressed_size: payload.len() as u32,
+            flags: 0,
+        }],
+        nodes.len() as u32,
+        &nodes,
+        &payload,
+    );
+    let err = UnityFsBundle::parse(&bundle, None).unwrap_err().to_string();
+    assert!(err.contains("overlap"), "{err}");
+}
+
 // --- MMap tables: LRGB parsers agree and reject ambiguous directories ------------------------
 
 fn lrgb_table(total_rows: u32) -> Vec<u8> {
@@ -723,6 +748,8 @@ fn transaction_backup_snapshots_cannot_escape_state_dir_through_a_junction() {
     let sha = ap_core::hash::sha256_hex(b"ORIGINAL");
     std::fs::write(outside.join(format!("{sha}.bak")), b"ORIGINAL").unwrap();
     std::fs::write(game.join("a.r"), b"PATCHED").unwrap();
+    std::fs::write(game.join("GameAssembly.dll"), b"NEW_ASM").unwrap();
+    std::fs::create_dir_all(game.join("AzurPromiliaJP_Data")).unwrap();
     let receipt = serde_json::json!({
         "schema": 1,
         "created_at": "2026-12-01T00:00:00Z",
@@ -730,6 +757,7 @@ fn transaction_backup_snapshots_cannot_escape_state_dir_through_a_junction() {
         "data_revision": "rev",
         "catalog_sha256": "aa",
         "mapping_sha256": "bb",
+        "assembly_sha256": ap_core::hash::sha256_hex(b"OLD_ASM"),
         "mods": [],
         "mob_distance_increase": null,
         "prev_async_shaders": false,
@@ -755,6 +783,30 @@ fn transaction_backup_snapshots_cannot_escape_state_dir_through_a_junction() {
     assert!(tx.restore_from_receipt().is_err());
     assert_eq!(std::fs::read(game.join("a.r")).unwrap(), b"PATCHED");
 
+    // Health inspection and stale-receipt retirement must also reject the junctioned snapshot.
+    let health = ap_core::health::inspect_install_health(
+        &game,
+        &state,
+        ap_core::health::HealthCheckOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(health.receipt.unwrap().backup_errors, 1);
+    let retire = ap_core::repair::repair_cache_with_prefs::<ap_core::settings::MemoryPrefsStore>(
+        &game,
+        &state,
+        ap_core::repair::CacheRepairOptions {
+            purge_unhealable: false,
+            retire_stale_receipt: true,
+            dry_run: true,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        !retire.receipt_cleanup.unresolved.is_empty(),
+        "stale-receipt retirement must not trust a junctioned originals/ snapshot"
+    );
+
     // The same layout with a real `originals/` directory restores normally.
     std::fs::remove_dir(state.join("originals")).unwrap();
     std::fs::create_dir(state.join("originals")).unwrap();
@@ -765,6 +817,28 @@ fn transaction_backup_snapshots_cannot_escape_state_dir_through_a_junction() {
     .unwrap();
     tx.restore_from_receipt().unwrap();
     assert_eq!(std::fs::read(game.join("a.r")).unwrap(), b"ORIGINAL");
+}
+
+#[test]
+fn transaction_restore_rejects_duplicate_target_records_before_mutating() {
+    use ap_core::tx::TransactionManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&game).unwrap();
+    let tx = TransactionManager::new(&game, &state);
+    commit_one(&tx, &[("created.r", b"NEW")]).unwrap();
+    let mut receipt = tx.load_receipt().unwrap().unwrap();
+    let dup = receipt.files[0].clone();
+    receipt.files.push(dup);
+    std::fs::write(
+        tx.receipt_path(),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    assert!(tx.restore_from_receipt().is_err());
+    assert_eq!(std::fs::read(game.join("created.r")).unwrap(), b"NEW");
 }
 
 // --- News cache: body length cannot truncate through i32 -------------------------------------

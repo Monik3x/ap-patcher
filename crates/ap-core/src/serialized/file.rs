@@ -336,7 +336,7 @@ impl SerializedFile {
         }
 
         let meta_end = 0x30 + metadata_size;
-        let mut r = LeReader::new(buf, 0x30);
+        let mut r = LeReader::new(&buf[..meta_end], 0x30);
         let unity_version = r.read_cstr()?;
         let target_platform = r.read_u32()?;
         let enable_type_tree = r.read_u8()? != 0;

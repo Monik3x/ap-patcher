@@ -209,7 +209,7 @@ pub fn load_data_pack_bytes(
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
     let catalog_gz = read_zip_entry(&mut archive, "english.catalog.json.gz")?;
     let mapping_raw = read_zip_entry(&mut archive, "mapping.json")?;
-    let news_raw = read_zip_entry(&mut archive, "news.catalog.json").ok();
+    let news_raw = read_optional_zip_entry(&mut archive, "news.catalog.json")?;
 
     let catalog_gz_sha256 = sha256_hex(&catalog_gz);
     let mapping_sha256 = sha256_hex(&mapping_raw);
@@ -222,7 +222,13 @@ pub fn load_data_pack_bytes(
         if let Some(d) = spec.files.get("mapping.json") {
             verify_digest("mapping.json", &mapping_raw, d.size, &d.sha256)?;
         }
-        if let (Some(d), Some(raw)) = (&spec.news, &news_raw) {
+        if let Some(d) = &spec.news {
+            let raw = news_raw.as_deref().ok_or_else(|| {
+                PatchError::MissingContent(
+                    "channel manifest advertises news.catalog.json, but it is absent from english-data.zip"
+                        .into(),
+                )
+            })?;
             verify_digest("news.catalog.json", raw, d.size, &d.sha256)?;
         }
     }
@@ -247,6 +253,17 @@ pub fn load_data_pack_bytes(
 
 fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8>> {
     read_capped(archive.by_name(name)?, name)
+}
+
+fn read_optional_zip_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    match archive.by_name(name) {
+        Ok(entry) => read_capped(entry, name).map(Some),
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn verify_digest(target: &str, bytes: &[u8], expected_size: u64, expected_sha: &str) -> Result<()> {
