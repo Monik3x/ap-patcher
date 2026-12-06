@@ -10,6 +10,11 @@ pub const FLAG_BLOCK_INFO_NEED_PADDING: u32 = 0x200;
 pub const FLAG_UNITYCN_MASK: u32 = 0x1400;
 pub const BLOCK_FLAG_ENCRYPTED: u16 = 0x100;
 
+/// Blocks-info bytes per block: uncompressed size, compressed size, flags.
+const BLOCK_INFO_SIZE: usize = 4 + 4 + 2;
+/// Blocks-info bytes per node with an empty path: offset, size, flags, NUL.
+const MIN_NODE_INFO_SIZE: usize = 8 + 8 + 4 + 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnityFsBlockInfo {
     pub uncompressed_size: u32,
@@ -66,6 +71,17 @@ impl<'a> BeReader<'a> {
         self.pos += n;
         Ok(s)
     }
+    /// Read a `u32` element count and reject it unless `count * min_elem_size` bytes remain.
+    fn read_count(&mut self, min_elem_size: usize, what: &str) -> Result<usize> {
+        let count = self.read_u32()? as usize;
+        let remaining = self.buf.len().saturating_sub(self.pos);
+        if count.saturating_mul(min_elem_size) > remaining {
+            return Err(PatchError::Format(format!(
+                "UnityFS {what} count {count} exceeds the remaining {remaining} bytes"
+            )));
+        }
+        Ok(count)
+    }
     fn read_u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(self.read_bytes(2)?.try_into().unwrap()))
     }
@@ -96,7 +112,36 @@ impl<'a> BeReader<'a> {
     }
 }
 
+/// Largest output an LZ4 block can produce per input byte. A sequence of `b` match-length
+/// extension bytes costs at least `3 + b` input bytes (token, offset, extensions) and yields at
+/// most `19 + 255 * b` output bytes; literals copy one byte per input byte.
+const LZ4_MAX_EXPANSION: usize = 255;
+
+/// Upper bound on LZMA output per input byte. The range coder's most probable binary decision
+/// costs at least -log2(1 - 31/2048) ~= 0.022 bits, and the cheapest 273-byte rep match takes
+/// about 14 decisions, so real streams stay below ~7,000x; 16,384x leaves headroom.
+const LZMA_MAX_EXPANSION: usize = 1 << 14;
+
+/// Largest LZMA dictionary the decoder will allocate (the `-9` preset maximum).
+const LZMA_MAX_DICT: usize = 64 << 20;
+
+/// Decompress one block (or the blocks-info section) to exactly `uncompressed_size` bytes.
 fn decompress_chunk(
+    comp_type: u32,
+    compressed: &[u8],
+    uncompressed_size: usize,
+) -> Result<Vec<u8>> {
+    let out = decompress_unchecked_len(comp_type, compressed, uncompressed_size)?;
+    if out.len() != uncompressed_size {
+        return Err(PatchError::Format(format!(
+            "UnityFS chunk decompressed to {} bytes, header declares {uncompressed_size}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn decompress_unchecked_len(
     comp_type: u32,
     compressed: &[u8],
     uncompressed_size: usize,
@@ -117,6 +162,18 @@ fn decompress_chunk(
             }
             let props = compressed[0];
             let dict_size = u32::from_le_bytes(compressed[1..5].try_into().unwrap());
+            if uncompressed_size > compressed.len().saturating_mul(LZMA_MAX_EXPANSION) {
+                return Err(PatchError::Format(format!(
+                    "LZMA chunk of {} bytes cannot expand to {uncompressed_size} bytes",
+                    compressed.len()
+                )));
+            }
+            // The decoder allocates min(dict_size, uncompressed_size) up front.
+            if (dict_size as usize).min(uncompressed_size) > LZMA_MAX_DICT {
+                return Err(PatchError::Format(format!(
+                    "LZMA dictionary of {dict_size} bytes exceeds {LZMA_MAX_DICT}"
+                )));
+            }
             let mut reader = LzmaReader::new_with_props(
                 Cursor::new(&compressed[5..]),
                 uncompressed_size as u64,
@@ -125,14 +182,22 @@ fn decompress_chunk(
                 None,
             )
             .map_err(|e| PatchError::Format(format!("LZMA init failed: {e}")))?;
-            let mut out = Vec::with_capacity(uncompressed_size);
+            let mut out = Vec::new();
             reader
                 .read_to_end(&mut out)
                 .map_err(|e| PatchError::Format(format!("LZMA decompress failed: {e}")))?;
             Ok(out)
         }
-        2 | 3 => lz4_flex::block::decompress(compressed, uncompressed_size)
-            .map_err(|e| PatchError::Format(format!("LZ4 decompress failed: {e}"))),
+        2 | 3 => {
+            if uncompressed_size > compressed.len().saturating_mul(LZ4_MAX_EXPANSION) {
+                return Err(PatchError::Format(format!(
+                    "LZ4 chunk of {} bytes cannot expand to {uncompressed_size} bytes",
+                    compressed.len()
+                )));
+            }
+            lz4_flex::block::decompress(compressed, uncompressed_size)
+                .map_err(|e| PatchError::Format(format!("LZ4 decompress failed: {e}")))
+        }
         other => Err(PatchError::Unsupported(format!(
             "unsupported UnityFS compression type {other}"
         ))),
@@ -415,16 +480,18 @@ impl UnityFsBundle {
         }
 
         let info_comp_type = flags & FLAG_COMPRESSION_MASK;
-        let (blocks_info_raw, data_start) = if (flags & FLAG_BLOCKS_INFO_AT_END) != 0 {
+        let (blocks_info_raw, data_start, data_end) = if (flags & FLAG_BLOCKS_INFO_AT_END) != 0 {
             let start = r.pos;
             let info_off = data
                 .len()
                 .checked_sub(comp_blocks_info_size)
+                .filter(|&off| off >= start)
                 .ok_or_else(|| PatchError::Format("blocks_info_size exceeds bundle size".into()))?;
             let info_slice = &data[info_off..];
             (
                 decompress_chunk(info_comp_type, info_slice, uncomp_blocks_info_size)?,
                 start,
+                info_off,
             )
         } else {
             let info_slice = r.read_bytes(comp_blocks_info_size)?;
@@ -434,13 +501,14 @@ impl UnityFsBundle {
             (
                 decompress_chunk(info_comp_type, info_slice, uncomp_blocks_info_size)?,
                 r.pos,
+                data.len(),
             )
         };
 
         let mut ir = BeReader::new(&blocks_info_raw);
         let mut original_data_hash = [0u8; 16];
         original_data_hash.copy_from_slice(ir.read_bytes(16)?);
-        let block_count = ir.read_u32()? as usize;
+        let block_count = ir.read_count(BLOCK_INFO_SIZE, "block")?;
         let mut blocks = Vec::with_capacity(block_count);
         for _ in 0..block_count {
             blocks.push(UnityFsBlockInfo {
@@ -449,7 +517,7 @@ impl UnityFsBundle {
                 flags: ir.read_u16()?,
             });
         }
-        let node_count = ir.read_u32()? as usize;
+        let node_count = ir.read_count(MIN_NODE_INFO_SIZE, "node")?;
         let mut node_meta = Vec::with_capacity(node_count);
         for _ in 0..node_count {
             let offset = ir.read_u64()? as usize;
@@ -459,18 +527,28 @@ impl UnityFsBundle {
             node_meta.push((offset, size, nflags, path));
         }
 
-        let total_uncomp: usize = blocks.iter().map(|b| b.uncompressed_size as usize).sum();
-        let mut stream = Vec::with_capacity(total_uncomp);
-        let mut original_block_raws = Vec::with_capacity(block_count);
+        // Every block must sit between the header and `data_end` (the trailing blocks-info
+        // section, when present) before any block is copied or decompressed.
+        let mut block_ranges = Vec::with_capacity(block_count);
         let mut cursor = data_start;
         for (idx, blk) in blocks.iter().enumerate() {
-            let end = cursor + blk.compressed_size as usize;
-            if end > data.len() {
-                return Err(PatchError::Format(format!(
-                    "UnityFS block {idx} extends past end of file"
-                )));
-            }
-            let raw_slice = &data[cursor..end];
+            let end = cursor
+                .checked_add(blk.compressed_size as usize)
+                .filter(|&end| end <= data_end)
+                .ok_or_else(|| {
+                    PatchError::Format(format!(
+                        "UnityFS block {idx} extends past the block data region"
+                    ))
+                })?;
+            block_ranges.push(cursor..end);
+            cursor = end;
+        }
+
+        // Declared sizes are untrusted until each block decompresses to its exact length.
+        let mut stream = Vec::new();
+        let mut original_block_raws = Vec::with_capacity(block_count);
+        for (idx, (blk, range)) in blocks.iter().zip(block_ranges).enumerate() {
+            let raw_slice = &data[range];
             original_block_raws.push(raw_slice.to_vec());
             let comp_type = (blk.flags & 0x3f) as u32;
             let encrypted = (blk.flags & BLOCK_FLAG_ENCRYPTED) != 0;
@@ -490,12 +568,14 @@ impl UnityFsBundle {
                 decompress_chunk(comp_type, raw_slice, blk.uncompressed_size as usize)?
             };
             stream.extend_from_slice(&chunk);
-            cursor = end;
         }
 
         let mut nodes = Vec::with_capacity(node_count);
         for (offset, size, nflags, path) in node_meta {
-            if offset + size > stream.len() {
+            if offset
+                .checked_add(size)
+                .is_none_or(|end| end > stream.len())
+            {
                 return Err(PatchError::Format(format!(
                     "UnityFS node '{path}' ({offset}+{size}) exceeds stream ({})",
                     stream.len()
@@ -794,8 +874,10 @@ impl UnityFsBundle {
         }
         if improved {
             let (out, rt) = assemble(&built_blocks, Some(slot))?;
-            best_out = out;
-            raw_total = rt;
+            if rt < raw_total {
+                best_out = out;
+                raw_total = rt;
+            }
             if raw_total <= slot {
                 return Ok(best_out);
             }
@@ -823,8 +905,10 @@ impl UnityFsBundle {
                     built_blocks[idx].comp_bytes = lzma_bytes;
                     built_blocks[idx].flags = 1;
                     let (out, rt) = assemble(&built_blocks, Some(slot))?;
-                    best_out = out;
-                    raw_total = rt;
+                    if rt < raw_total {
+                        best_out = out;
+                        raw_total = rt;
+                    }
                     if raw_total <= slot {
                         return Ok(best_out);
                     }
@@ -954,5 +1038,12 @@ mod tests {
         let reparsed_lzma = UnityFsBundle::parse(&lzma_fitted, Some(&aes_key)).unwrap();
         assert_eq!(reparsed_lzma.original_blocks[1].flags & 0x3f, 1);
         assert_eq!(reparsed_lzma.nodes[0].data, parsed.nodes[0].data);
+
+        // 3. Even when an impossible slot forces every LZMA fallback stage to run, the returned
+        // archive must never grow larger than the baseline `rebuild_to_fit(None)` output.
+        let impossible = parsed.rebuild_to_fit(Some(1)).unwrap();
+        assert!(impossible.len() <= lz4_only.len());
+        let reparsed_impossible = UnityFsBundle::parse(&impossible, Some(&aes_key)).unwrap();
+        assert_eq!(reparsed_impossible.nodes[0].data, parsed.nodes[0].data);
     }
 }

@@ -132,6 +132,17 @@ impl<'a> LeReader<'a> {
     fn read_i64(&mut self) -> Result<i64> {
         Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
     }
+    /// Read a `u32` element count and reject it unless `count * min_elem_size` bytes remain.
+    fn read_count(&mut self, min_elem_size: usize, what: &str) -> Result<usize> {
+        let count = self.read_u32()? as usize;
+        let remaining = self.buf.len().saturating_sub(self.pos);
+        if count.saturating_mul(min_elem_size) > remaining {
+            return Err(PatchError::Format(format!(
+                "SerializedFile {what} count {count} exceeds the remaining {remaining} bytes"
+            )));
+        }
+        Ok(count)
+    }
     fn read_cstr(&mut self) -> Result<String> {
         let start = self.pos;
         while self.pos < self.buf.len() && self.buf[self.pos] != 0 {
@@ -292,6 +303,9 @@ fn read_type_string(str_buf: &[u8], offset: u32) -> Result<String> {
         .map_err(|e| PatchError::Format(format!("invalid UTF-8 in TypeTree string: {e}")))
 }
 
+/// Bytes in one object-table entry: path_id, byte_start, byte_size, type_index.
+const OBJECT_ENTRY_SIZE: usize = 8 + 8 + 4 + 4;
+
 impl SerializedFile {
     /// Parse a Unity SerializedFile v22 (little-endian body, big-endian 48-byte header).
     pub fn parse(buf: &[u8]) -> Result<Self> {
@@ -384,7 +398,7 @@ impl SerializedFile {
                     });
                 }
 
-                let dep_count = r.read_u32()? as usize;
+                let dep_count = r.read_count(4, "type dependency")?;
                 type_dependencies.reserve(dep_count);
                 for _ in 0..dep_count {
                     type_dependencies.push(r.read_i32()?);
@@ -403,14 +417,20 @@ impl SerializedFile {
             });
         }
 
-        let obj_count = r.read_u32()? as usize;
-        let mut objects = Vec::with_capacity(obj_count);
+        let obj_count = r.read_count(OBJECT_ENTRY_SIZE, "object")?;
+        let mut slots = Vec::with_capacity(obj_count);
         for _ in 0..obj_count {
             r.align(4);
             let path_id = r.read_i64()?;
             let byte_start = r.read_u64()? as usize;
             let byte_size = r.read_u32()? as usize;
             let type_index = r.read_i32()?;
+            if usize::try_from(type_index).map_or(true, |i| i >= types.len()) {
+                return Err(PatchError::Format(format!(
+                    "object path_id={path_id} type_index {type_index} outside {} types",
+                    types.len()
+                )));
+            }
             let abs_start = data_offset
                 .checked_add(byte_start)
                 .ok_or_else(|| PatchError::Format("object byte_start overflow".into()))?;
@@ -422,12 +442,27 @@ impl SerializedFile {
                     "object path_id={path_id} exceeds SerializedFile length"
                 )));
             }
-            objects.push(SerializedObject {
+            slots.push((abs_start, abs_end, path_id, type_index));
+        }
+        // In-place serialization rewrites each object's slot; aliased slots would let one edit
+        // change another object. Checking before copying also bounds the total copied payload by
+        // the file length, so N aliased slots cannot force N copies of the data region.
+        let mut sorted: Vec<_> = slots.iter().filter(|s| s.0 < s.1).collect();
+        sorted.sort_unstable();
+        if let Some(pair) = sorted.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(PatchError::Format(format!(
+                "objects path_id={} and path_id={} overlap",
+                pair[0].2, pair[1].2
+            )));
+        }
+        let objects = slots
+            .into_iter()
+            .map(|(start, end, path_id, type_index)| SerializedObject {
                 path_id,
                 type_index,
-                data: buf[abs_start..abs_end].to_vec(),
-            });
-        }
+                data: buf[start..end].to_vec(),
+            })
+            .collect();
 
         let trailing_metadata = if r.pos <= meta_end {
             buf[r.pos..meta_end].to_vec()

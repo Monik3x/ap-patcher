@@ -395,6 +395,14 @@ fn match_source_entry<'a>(entry: &'a SourceTextEntry, source_sha256: &str) -> Op
     }
 }
 
+/// Lookups compare against `sha256_hex`, so any other spelling of a digest could never match.
+fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl CatalogIndex {
     pub fn build(
         catalog: &TranslationCatalog,
@@ -413,9 +421,9 @@ impl CatalogIndex {
         let mut counts_by_table: BTreeMap<String, usize> = BTreeMap::new();
 
         for entry in &catalog.entries {
-            if entry.source_sha256.len() != 64 {
+            if !is_sha256_hex(&entry.source_sha256) {
                 return Err(PatchError::Catalog(format!(
-                    "invalid source_sha256 length for {}/{}",
+                    "source_sha256 for {}/{} is not 64 lowercase hex digits",
                     entry.table, entry.key
                 )));
             }
@@ -651,10 +659,31 @@ impl CatalogIndex {
     }
 }
 
+/// Largest decompressed payload accepted from one gzip stream or zip member of a data or source
+/// pack. Declared and compressed sizes are untrusted, so reads stop here instead.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 256 << 20;
+
+/// Read `reader` to the end, failing once it yields more than `MAX_DECOMPRESSED_BYTES`.
+pub(crate) fn read_capped(reader: impl Read, what: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader
+        .take(MAX_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err(PatchError::Format(format!(
+            "{what} decompresses past the {} MiB limit",
+            MAX_DECOMPRESSED_BYTES >> 20
+        )));
+    }
+    Ok(out)
+}
+
+pub(crate) fn gunzip_capped(gz_bytes: &[u8], what: &str) -> Result<Vec<u8>> {
+    read_capped(GzDecoder::new(gz_bytes), what)
+}
+
 pub fn parse_catalog_gz(gz_bytes: &[u8]) -> Result<TranslationCatalog> {
-    let mut decoder = GzDecoder::new(gz_bytes);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw)?;
+    let raw = gunzip_capped(gz_bytes, "translation catalog")?;
     let catalog: TranslationCatalog = serde_json::from_slice(&raw)?;
     if catalog.schema != 1 {
         return Err(PatchError::Unsupported(format!(
@@ -699,9 +728,7 @@ pub(crate) fn parse_language_pack_json(raw: &[u8]) -> Result<CommunityLanguagePa
 }
 
 pub fn parse_language_pack_gz(gz_bytes: &[u8]) -> Result<CommunityLanguagePack> {
-    let mut decoder = GzDecoder::new(gz_bytes);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw)?;
+    let raw = gunzip_capped(gz_bytes, "community language pack")?;
     parse_language_pack_json(&raw)
 }
 

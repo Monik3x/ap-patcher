@@ -1,6 +1,7 @@
 use crate::catalog::{
     check_capabilities, parse_catalog_gz, parse_language_pack_gz, parse_mapping,
-    parse_news_catalog, CommunityLanguagePack, NewsCatalog, PatchMapping, TranslationCatalog,
+    parse_news_catalog, read_capped, CommunityLanguagePack, NewsCatalog, PatchMapping,
+    TranslationCatalog,
 };
 use crate::error::{PatchError, Result};
 use crate::hash::sha256_hex;
@@ -245,10 +246,7 @@ pub fn load_data_pack_bytes(
 }
 
 fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8>> {
-    let mut entry = archive.by_name(name)?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut out)?;
-    Ok(out)
+    read_capped(archive.by_name(name)?, name)
 }
 
 fn verify_digest(target: &str, bytes: &[u8], expected_size: u64, expected_sha: &str) -> Result<()> {

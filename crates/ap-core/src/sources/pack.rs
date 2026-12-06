@@ -1,17 +1,16 @@
-use crate::catalog::parse_language_pack_json;
 use crate::catalog::CommunityLanguagePack;
+use crate::catalog::{gunzip_capped, parse_language_pack_json};
 use crate::error::{PatchError, Result};
 use crate::hash::sha256_hex;
 use crate::tx::write_atomic;
 use crate::vstring::VStringPool;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -377,9 +376,7 @@ pub fn write_external_source_pack_gz(pack: &ExternalSourcePack, dest: &Path) -> 
 }
 
 pub fn parse_external_source_pack_gz(gz_bytes: &[u8]) -> Result<ExternalSourcePack> {
-    let mut decoder = GzDecoder::new(gz_bytes);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw)?;
+    let raw = gunzip_capped(gz_bytes, "external source pack")?;
     let pack: ExternalSourcePack = serde_json::from_slice(&raw)?;
     validate_external_pack(&pack)?;
     Ok(pack)
@@ -404,9 +401,7 @@ fn validate_external_pack(pack: &ExternalSourcePack) -> Result<()> {
 /// Auto-detect and parse either a Lani27 `CommunityLanguagePack` or an `ExternalSourcePack` from gzip bytes
 /// in a single decompression pass.
 pub fn parse_overlay_gz(gz_bytes: &[u8]) -> Result<TranslationOverlay> {
-    let mut decoder = GzDecoder::new(gz_bytes);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw)?;
+    let raw = gunzip_capped(gz_bytes, "translation overlay")?;
 
     #[derive(Deserialize)]
     struct FormatProbe {

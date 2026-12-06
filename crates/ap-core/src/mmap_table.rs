@@ -87,7 +87,12 @@ pub fn parse_lrgb_table_header(buf: &[u8], off: usize) -> Result<LrgbTableHeader
     }
     let col_count = read_u32_be(buf, off + 0x0c)?;
     let total_rows = read_u32_be(buf, off + 0x10)?;
-    let row_count = total_rows.saturating_sub(3) as usize;
+    if total_rows < 3 {
+        return Err(PatchError::Format(format!(
+            "invalid total_rows {total_rows} in LRGB table at 0x{off:x}"
+        )));
+    }
+    let row_count = (total_rows - 3) as usize;
     let s0 = read_u32_be(buf, off + 0x14)? as usize;
     let s1 = read_u32_be(buf, off + 0x18)? as usize;
     let s2 = read_u32_be(buf, off + 0x1c)? as usize;
@@ -179,6 +184,9 @@ fn read_table_dir(buf: &[u8], pos: &mut usize) -> Result<BTreeMap<String, usize>
         let name = read_len_str(buf, pos)?;
         let off = read_u32_le(buf, *pos)? as usize;
         *pos += 4;
+        if map.contains_key(&name) {
+            return Err(PatchError::Format(format!("duplicate table '{name}'")));
+        }
         map.insert(name, off);
     }
     Ok(map)
@@ -633,6 +641,11 @@ pub fn apply_mob_distance_increase(
         .ok_or_else(|| PatchError::Mod("missing ground mob distances".into()))?;
 
     let target_val = max_ground + (increase as i32);
+    if !(1..=1000).contains(&target_val) {
+        return Err(PatchError::Mod(format!(
+            "Mob distance target {target_val} exceeds supported range 1..=1000"
+        )));
+    }
 
     for p in &profiles {
         let mut updated = p.values.clone();
@@ -906,5 +919,30 @@ mod tests {
             vec!["title", "type", "value"]
         );
         assert!(read_lrgb_string_section(b"\x16\x06short").is_err());
+    }
+
+    #[test]
+    fn test_mob_distance_rejects_target_above_1000_without_mutating() {
+        let mut pool = VStringPool::from_strings(vec![None, Some("list<int>".into())], 16);
+        let type_id = pool.find_id("list<int>").unwrap();
+        let mut const_rows = Vec::new();
+        for name in MOB_GROUND_PROFILES.iter().chain(MOB_FLY_PROFILES.iter()) {
+            let tid = pool.intern(name);
+            let vid = pool.intern("950|950|950|950|950|15|15|15|15|15|0|0|0|0|0");
+            const_rows.push((tid, type_id, vid));
+        }
+        let mut table_data = build_table_data_bytes(
+            &[("game_const", build_lrgb_3col_const_table(&const_rows))],
+            &[],
+        );
+        let before = table_data.clone();
+        let before_pool_len = pool.strings.len();
+
+        let err = apply_mob_distance_increase(&mut table_data, &mut pool, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1..=1000"), "{err}");
+        assert_eq!(table_data, before);
+        assert_eq!(pool.strings.len(), before_pool_len);
     }
 }

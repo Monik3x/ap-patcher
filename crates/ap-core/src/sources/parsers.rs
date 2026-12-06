@@ -2,14 +2,14 @@ use super::pack::{
     ExternalSourcePack, SourceProvenance, SourceTextEntry, TranslationSourceId, VStringAnchor,
     EXTERNAL_SOURCE_FORMAT, EXTERNAL_SOURCE_SCHEMA,
 };
+use crate::catalog::{gunzip_capped, read_capped};
 use crate::error::{PatchError, Result};
 use crate::hash::sha256_hex;
 use chrono::Utc;
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use zip::ZipArchive;
 
 /// Supported Ruza-Lang VStringPool data revision with verified wide-span JP anchors.
@@ -143,12 +143,16 @@ pub fn parse_kibotl_zip(
             continue;
         }
 
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
-        if bucket == "official" {
-            official_files.insert(subpath.to_string(), buf);
+        let buf = read_capped(&mut entry, &raw_name)?;
+        let files = if bucket == "official" {
+            &mut official_files
         } else {
-            translation_files.insert(subpath.to_string(), buf);
+            &mut translation_files
+        };
+        if files.insert(subpath.to_string(), buf).is_some() {
+            return Err(PatchError::Catalog(format!(
+                "KiboTL archive has more than one {bucket}/{subpath}"
+            )));
         }
     }
 
@@ -633,9 +637,7 @@ fn ruza_anchors_for_revision(data_revision: &str) -> Result<Vec<VStringAnchor>> 
 /// Parse Ruza-Lang `resources/builtin_<lang>.bin.gz`: gzipped `u32 count` followed by
 /// `count` records of `(u16 key_len, utf8 key, u32 val_len, utf8 value)`.
 pub fn parse_ruza_builtin_bin_gz(gz_bytes: &[u8]) -> Result<BTreeMap<String, SourceTextEntry>> {
-    let mut decoder = GzDecoder::new(gz_bytes);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw)?;
+    let raw = gunzip_capped(gz_bytes, "Ruza-Lang builtin.bin.gz")?;
     if raw.len() < 4 {
         return Err(PatchError::Format(
             "Ruza-Lang builtin.bin.gz payload truncated".into(),

@@ -34,7 +34,9 @@ fn subtree_end(nodes: &[TypeTreeNode], idx: usize) -> usize {
 
 fn direct_children(nodes: &[TypeTreeNode], idx: usize) -> Vec<usize> {
     let end = subtree_end(nodes, idx);
-    let target_level = nodes[idx].level + 1;
+    let Some(target_level) = nodes[idx].level.checked_add(1) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for (i, node) in nodes.iter().enumerate().take(end).skip(idx + 1) {
         if node.level == target_level {
