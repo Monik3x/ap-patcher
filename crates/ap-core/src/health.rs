@@ -698,7 +698,7 @@ fn verify_receipt_health(
     receipt: &InstallReceipt,
 ) -> ReceiptHealthReport {
     let originals_dir = state_dir.join("originals");
-    let mut verified_backups: HashMap<String, bool> = HashMap::new();
+    let mut backup_digests: HashMap<String, Option<String>> = HashMap::new();
 
     let mut matched_patched = 0usize;
     let mut matched_original = 0usize;
@@ -712,14 +712,14 @@ fn verify_receipt_health(
         let backup_ok = if rec.originally_absent {
             true
         } else {
-            *verified_backups
+            backup_digests
                 .entry(rec.backup_name.clone())
                 .or_insert_with(|| {
                     let bak_path = originals_dir.join(&rec.backup_name);
-                    file_size_and_sha256(&bak_path)
-                        .map(|(_, sha)| sha == rec.original_sha256)
-                        .unwrap_or(false)
+                    file_size_and_sha256(&bak_path).ok().map(|(_, sha)| sha)
                 })
+                .as_deref()
+                == Some(rec.original_sha256.as_str())
         };
         if !backup_ok {
             backup_errors += 1;
@@ -1475,7 +1475,7 @@ pub fn inspect_install_health(
     })
 }
 
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

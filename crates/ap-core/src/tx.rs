@@ -112,6 +112,16 @@ pub struct PreparedTransaction {
     pub taa_backup: Option<TaaBackup>,
 }
 
+/// Key under which a normalized game-relative path is deduplicated: Windows file names are
+/// case-insensitive, so `Foo.r` and `foo.r` name the same file and must share one record.
+fn path_identity(norm: &str) -> String {
+    if cfg!(windows) {
+        norm.to_lowercase()
+    } else {
+        norm.to_owned()
+    }
+}
+
 /// OS-owned exclusive state-dir lock guard preventing concurrent patcher processes from racing.
 /// Uses `File::try_lock()` (kernel `LockFileEx` on Windows, `flock` on Unix), which the OS
 /// automatically releases if the process crashes or is forcibly terminated.
@@ -197,13 +207,162 @@ impl TransactionManager {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
+    /// Normalize and validate that `relative_path` is a strict relative descendant of
+    /// `self.game_root` (no `..`, root/drive/UNC prefixes, NUL bytes, or symlink/reparse escapes).
+    ///
+    /// The returned string is the only accepted spelling: `.` and empty segments are rejected
+    /// rather than normalized, as are `:` (NTFS streams) and trailing dots/spaces (which Win32
+    /// strips), so one file cannot be addressed under two different receipt keys.
+    fn resolve_game_path(&self, relative_path: &str) -> Result<(String, PathBuf)> {
+        if relative_path.is_empty() || relative_path.contains('\0') {
+            return Err(PatchError::Recovery(format!(
+                "invalid empty or NUL-containing target path '{relative_path}'"
+            )));
+        }
+        let norm = relative_path.replace('\\', "/");
+        if norm.starts_with('/') || norm.ends_with('/') {
+            return Err(PatchError::Recovery(format!(
+                "target path '{relative_path}' must be relative to the game root"
+            )));
+        }
+        for seg in norm.split('/') {
+            if seg.is_empty()
+                || seg == "."
+                || seg.contains(':')
+                || (seg.ends_with('.') && seg != "..")
+                || seg.ends_with(' ')
+            {
+                return Err(PatchError::Recovery(format!(
+                    "target path '{relative_path}' has a non-canonical segment '{seg}'"
+                )));
+            }
+        }
+        let mut clean = PathBuf::new();
+        for comp in Path::new(&norm).components() {
+            match comp {
+                std::path::Component::Normal(seg) => clean.push(seg),
+                _ => {
+                    return Err(PatchError::Recovery(format!(
+                        "target path '{relative_path}' escapes game root"
+                    )));
+                }
+            }
+        }
+        let full = self.game_root.join(&clean);
+        let root_canon = fs::canonicalize(&self.game_root).map_err(|e| {
+            PatchError::Recovery(format!(
+                "cannot resolve game root '{}': {e}",
+                self.game_root.display()
+            ))
+        })?;
+        let mut cur = self.game_root.clone();
+        for seg in clean.iter() {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if crate::health::is_symlink_or_reparse_point(&meta) {
+                        return Err(PatchError::Recovery(format!(
+                            "target path '{relative_path}' traverses a symlink at '{}'",
+                            cur.display()
+                        )));
+                    }
+                    let cur_canon = fs::canonicalize(&cur)?;
+                    if !cur_canon.starts_with(&root_canon) {
+                        return Err(PatchError::Recovery(format!(
+                            "target path '{relative_path}' resolves outside game root"
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(PatchError::Io(e)),
+            }
+        }
+        Ok((norm, full))
+    }
+
+    /// Validate that `backup_name` is a single filename under `self.originals_dir()`, and that
+    /// neither `originals/` nor an existing snapshot is a symlink or reparse point resolving
+    /// outside `state_dir`.
+    fn resolve_backup_path(&self, backup_name: &str) -> Result<PathBuf> {
+        if backup_name.is_empty()
+            || backup_name.contains('\0')
+            || backup_name.contains('/')
+            || backup_name.contains('\\')
+            || backup_name.contains(':')
+        {
+            return Err(PatchError::Recovery(format!(
+                "invalid backup snapshot name '{backup_name}'"
+            )));
+        }
+        let mut comps = Path::new(backup_name).components();
+        let seg = match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(seg)), None) => seg,
+            _ => {
+                return Err(PatchError::Recovery(format!(
+                    "backup snapshot name '{backup_name}' escapes originals directory"
+                )))
+            }
+        };
+        let originals = self.checked_originals_dir()?;
+        let path = originals.join(seg);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::health::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+                Err(PatchError::Recovery(format!(
+                    "backup snapshot '{}' is not a regular file inside originals/",
+                    path.display()
+                )))
+            }
+            Ok(_) | Err(_) => Ok(path),
+        }
+    }
+
+    /// Return `originals_dir()` after verifying it is a real directory (not a symlink or
+    /// junction) whose canonical path lies inside the canonical `state_dir`. A missing
+    /// `originals/` is accepted; it is created by `ensure_originals_dir`.
+    fn checked_originals_dir(&self) -> Result<PathBuf> {
+        let dir = self.originals_dir();
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
+            Err(e) => return Err(PatchError::Io(e)),
+        };
+        let escapes = || {
+            PatchError::Recovery(format!(
+                "originals directory '{}' is a link or resolves outside the state directory",
+                dir.display()
+            ))
+        };
+        if crate::health::is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+            return Err(escapes());
+        }
+        let state_canon = fs::canonicalize(&self.state_dir)?;
+        if fs::canonicalize(&dir)?.parent() != Some(state_canon.as_path()) {
+            return Err(escapes());
+        }
+        Ok(dir)
+    }
+
+    fn ensure_originals_dir(&self) -> Result<PathBuf> {
+        fs::create_dir_all(&self.state_dir)?;
+        if let Err(e) = fs::create_dir(self.originals_dir()) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(PatchError::Io(e));
+            }
+        }
+        self.checked_originals_dir()
+    }
+
     /// Read the verified original baseline bytes for `relative_path`, returning `Ok(None)` if the
     /// file was originally absent on disk.
     pub fn read_original_baseline_opt(&self, relative_path: &str) -> Result<Option<Vec<u8>>> {
-        let norm = relative_path.replace('\\', "/");
+        let (norm, target_path) = self.resolve_game_path(relative_path)?;
         if let Some(receipt) = self.load_receipt()? {
-            if let Some(rec) = receipt.files.iter().find(|f| f.relative_path == norm) {
-                let target_path = self.game_root.join(&norm);
+            let key = path_identity(&norm);
+            if let Some(rec) = receipt
+                .files
+                .iter()
+                .find(|f| path_identity(&f.relative_path) == key)
+            {
                 if rec.originally_absent {
                     if target_path.is_file() {
                         let disk_sha = sha256_hex(&fs::read(&target_path)?);
@@ -222,7 +381,7 @@ impl TransactionManager {
                         "file '{norm}' changed outside patcher since last apply; restore or repair before re-applying"
                     )));
                 }
-                let backup_path = self.originals_dir().join(&rec.backup_name);
+                let backup_path = self.resolve_backup_path(&rec.backup_name)?;
                 let orig = fs::read(&backup_path).map_err(|_| {
                     PatchError::Recovery(format!(
                         "missing saved original snapshot '{}' for '{norm}'",
@@ -240,7 +399,6 @@ impl TransactionManager {
                 return Ok(Some(orig));
             }
         }
-        let target_path = self.game_root.join(&norm);
         if !target_path.is_file() {
             return Ok(None);
         }
@@ -284,36 +442,39 @@ impl TransactionManager {
         }
 
         let prior_receipt = self.load_receipt()?;
-        let prior_by_path: HashMap<String, FilePatchRecord> = prior_receipt
-            .as_ref()
-            .map(|r| {
-                r.files
-                    .iter()
-                    .map(|f| (f.relative_path.clone(), f.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut prior_by_path: HashMap<String, FilePatchRecord> = HashMap::new();
+        for f in prior_receipt.iter().flat_map(|r| &r.files) {
+            if prior_by_path
+                .insert(path_identity(&f.relative_path), f.clone())
+                .is_some()
+            {
+                return Err(PatchError::Recovery(format!(
+                    "receipt lists '{}' more than once",
+                    f.relative_path
+                )));
+            }
+        }
 
         let true_prev_async = prior_receipt
             .as_ref()
             .map(|r| r.prev_async_shaders)
             .unwrap_or(prev_async_shaders);
 
-        fs::create_dir_all(self.originals_dir())?;
+        self.ensure_originals_dir()?;
         let mut records = Vec::with_capacity(staged.len());
         let mut staged_paths = HashSet::new();
 
         for item in staged {
-            let norm = item.relative_path.replace('\\', "/");
-            if !staged_paths.insert(norm.clone()) {
+            let (norm, target_path) = self.resolve_game_path(&item.relative_path)?;
+            let key = path_identity(&norm);
+            if !staged_paths.insert(key.clone()) {
                 return Err(PatchError::Recovery(format!(
                     "duplicate staged target '{norm}'"
                 )));
             }
             let patched_sha = sha256_hex(&item.new_bytes);
 
-            if let Some(prev_rec) = prior_by_path.get(&norm) {
-                let target_path = self.game_root.join(&norm);
+            if let Some(prev_rec) = prior_by_path.get(&key) {
                 if prev_rec.originally_absent {
                     let pre_sha = if target_path.is_file() {
                         let disk_sha = sha256_hex(&fs::read(&target_path)?);
@@ -344,7 +505,7 @@ impl TransactionManager {
                             "file '{norm}' modified externally; refusing to overwrite baseline"
                         )));
                     }
-                    let bak = self.originals_dir().join(&prev_rec.backup_name);
+                    let bak = self.resolve_backup_path(&prev_rec.backup_name)?;
                     let bak_sha = sha256_hex(&fs::read(&bak)?);
                     if bak_sha != prev_rec.original_sha256 {
                         return Err(PatchError::ChecksumMismatch {
@@ -365,68 +526,66 @@ impl TransactionManager {
                         backup_name: prev_rec.backup_name.clone(),
                     });
                 }
+            } else if !target_path.is_file() {
+                records.push(FilePatchRecord {
+                    relative_path: norm,
+                    role: item.role.clone(),
+                    originally_absent: true,
+                    original_sha256: String::new(),
+                    original_size: 0,
+                    pre_tx_sha256: None,
+                    patched_sha256: patched_sha,
+                    patched_size: item.new_bytes.len() as u64,
+                    backup_name: String::new(),
+                });
             } else {
-                let target_path = self.game_root.join(&norm);
-                if !target_path.is_file() {
-                    records.push(FilePatchRecord {
-                        relative_path: norm,
-                        role: item.role.clone(),
-                        originally_absent: true,
-                        original_sha256: String::new(),
-                        original_size: 0,
-                        pre_tx_sha256: None,
-                        patched_sha256: patched_sha,
-                        patched_size: item.new_bytes.len() as u64,
-                        backup_name: String::new(),
-                    });
-                } else {
-                    let orig_bytes = fs::read(&target_path).map_err(|e| {
-                        PatchError::MissingContent(format!(
-                            "cannot read target '{}': {e}",
-                            target_path.display()
-                        ))
-                    })?;
-                    let orig_sha = sha256_hex(&orig_bytes);
-                    let backup_name = format!("{orig_sha}.bak");
-                    let backup_path = self.originals_dir().join(&backup_name);
-                    // NEVER trust an existing `<orig_sha>.bak` by filename alone: verify its bytes
-                    // against `orig_sha`, and rewrite + readback-verify if missing or corrupted!
-                    let backup_valid = backup_path.is_file()
-                        && fs::read(&backup_path)
-                            .map(|b| sha256_hex(&b) == orig_sha)
-                            .unwrap_or(false);
-                    if !backup_valid {
-                        write_atomic(&backup_path, &orig_bytes)?;
-                        let verified_sha = sha256_hex(&fs::read(&backup_path)?);
-                        if verified_sha != orig_sha {
-                            return Err(PatchError::ChecksumMismatch {
-                                target: format!("backup snapshot {backup_name}"),
-                                expected: orig_sha,
-                                actual: verified_sha,
-                            });
-                        }
+                let orig_bytes = fs::read(&target_path).map_err(|e| {
+                    PatchError::MissingContent(format!(
+                        "cannot read target '{}': {e}",
+                        target_path.display()
+                    ))
+                })?;
+                let orig_sha = sha256_hex(&orig_bytes);
+                let backup_name = format!("{orig_sha}.bak");
+                let backup_path = self.resolve_backup_path(&backup_name)?;
+                // NEVER trust an existing `<orig_sha>.bak` by filename alone: verify its bytes
+                // against `orig_sha`, and rewrite + readback-verify if missing or corrupted!
+                let backup_valid = backup_path.is_file()
+                    && fs::read(&backup_path)
+                        .map(|b| sha256_hex(&b) == orig_sha)
+                        .unwrap_or(false);
+                if !backup_valid {
+                    write_atomic(&backup_path, &orig_bytes)?;
+                    let verified_sha = sha256_hex(&fs::read(&backup_path)?);
+                    if verified_sha != orig_sha {
+                        return Err(PatchError::ChecksumMismatch {
+                            target: format!("backup snapshot {backup_name}"),
+                            expected: orig_sha,
+                            actual: verified_sha,
+                        });
                     }
-                    records.push(FilePatchRecord {
-                        relative_path: norm,
-                        role: item.role.clone(),
-                        originally_absent: false,
-                        original_sha256: orig_sha.clone(),
-                        original_size: orig_bytes.len() as u64,
-                        pre_tx_sha256: Some(orig_sha),
-                        patched_sha256: patched_sha,
-                        patched_size: item.new_bytes.len() as u64,
-                        backup_name,
-                    });
                 }
+                records.push(FilePatchRecord {
+                    relative_path: norm,
+                    role: item.role.clone(),
+                    originally_absent: false,
+                    original_sha256: orig_sha.clone(),
+                    original_size: orig_bytes.len() as u64,
+                    pre_tx_sha256: Some(orig_sha),
+                    patched_sha256: patched_sha,
+                    patched_size: item.new_bytes.len() as u64,
+                    backup_name,
+                });
             }
         }
 
         // Track any file patched in `prior_receipt` that is no longer in `staged` so both normal
         // commit and crash recovery know its verified pre-tx revision and original baseline.
         let mut to_restore_dropped: Vec<FilePatchRecord> = Vec::new();
-        for (path, prev_rec) in &prior_by_path {
-            if !staged_paths.contains(path) {
-                let target_path = self.game_root.join(path);
+        for prev_rec in prior_receipt.iter().flat_map(|r| &r.files) {
+            if !staged_paths.contains(&path_identity(&prev_rec.relative_path)) {
+                let path = &prev_rec.relative_path;
+                let (_, target_path) = self.resolve_game_path(path)?;
                 let pre_sha = if target_path.is_file() {
                     let disk_sha = sha256_hex(&fs::read(&target_path)?);
                     if disk_sha != prev_rec.patched_sha256
@@ -492,7 +651,7 @@ impl TransactionManager {
             self.restore_file_list(&prep.to_restore_dropped, false)?;
         }
         for (item, rec) in staged.iter().zip(prep.records.iter()) {
-            let target_path = self.game_root.join(&rec.relative_path);
+            let (_, target_path) = self.resolve_game_path(&rec.relative_path)?;
             write_atomic(&target_path, &item.new_bytes)?;
             let readback = fs::read(&target_path)?;
             let actual_sha = sha256_hex(&readback);
@@ -729,10 +888,10 @@ impl TransactionManager {
         }
 
         let mut plan: Vec<PlannedAction<'_>> = Vec::with_capacity(files.len());
-        let mut verified_backups: HashSet<String> = HashSet::new();
+        let mut verified_backups: HashMap<String, String> = HashMap::new();
 
         for rec in files {
-            let target_path = self.game_root.join(&rec.relative_path);
+            let (_, target_path) = self.resolve_game_path(&rec.relative_path)?;
 
             if rec.originally_absent {
                 if !target_path.is_file() {
@@ -775,21 +934,26 @@ impl TransactionManager {
                 }
             }
 
-            let backup_path = self.originals_dir().join(&rec.backup_name);
-            if verified_backups.insert(rec.backup_name.clone()) {
-                let (_, backup_sha) = file_size_and_sha256(&backup_path).map_err(|_| {
-                    PatchError::Recovery(format!(
-                        "backup snapshot '{}' for '{}' is missing",
-                        rec.backup_name, rec.relative_path
-                    ))
-                })?;
-                if backup_sha != rec.original_sha256 {
-                    return Err(PatchError::ChecksumMismatch {
-                        target: format!("backup snapshot {}", rec.backup_name),
-                        expected: rec.original_sha256.clone(),
-                        actual: backup_sha,
-                    });
+            let backup_path = self.resolve_backup_path(&rec.backup_name)?;
+            let backup_sha = match verified_backups.get(&rec.backup_name) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let (_, sha) = file_size_and_sha256(&backup_path).map_err(|_| {
+                        PatchError::Recovery(format!(
+                            "backup snapshot '{}' for '{}' is missing",
+                            rec.backup_name, rec.relative_path
+                        ))
+                    })?;
+                    verified_backups.insert(rec.backup_name.clone(), sha.clone());
+                    sha
                 }
+            };
+            if backup_sha != rec.original_sha256 {
+                return Err(PatchError::ChecksumMismatch {
+                    target: format!("backup snapshot {}", rec.backup_name),
+                    expected: rec.original_sha256.clone(),
+                    actual: backup_sha,
+                });
             }
 
             plan.push(PlannedAction::RestoreFromBackup {
@@ -876,8 +1040,12 @@ where
     {
         use std::io::Write;
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
 
     if let Err(e) = check() {
@@ -1284,5 +1452,76 @@ mod tests {
         assert!(legacy.assembly_sha256.is_none());
         assert!(legacy.package_versions.is_empty());
         assert!(legacy.patched_slices.is_empty());
+    }
+
+    #[test]
+    fn test_shared_backup_with_conflicting_expected_digests_fails_before_any_restore_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, state) = (dir.path().join("game"), dir.path().join("state"));
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("a.bin"), [b'A'; 4096]).unwrap();
+        fs::write(game.join("b.bin"), [b'B'; 2048]).unwrap();
+        fs::write(game.join("c.bin"), b"ORIG_C").unwrap();
+
+        let tx = TransactionManager::new(&game, &state);
+        let staged = vec![
+            StagedFile {
+                relative_path: "a.bin".into(),
+                role: "a".into(),
+                new_bytes: b"PATCHED_A".to_vec(),
+            },
+            StagedFile {
+                relative_path: "b.bin".into(),
+                role: "b".into(),
+                new_bytes: b"PATCHED_B".to_vec(),
+            },
+            StagedFile {
+                relative_path: "c.bin".into(),
+                role: "c".into(),
+                new_bytes: b"PATCHED_C".to_vec(),
+            },
+        ];
+        let mut receipt = tx
+            .commit(
+                &staged,
+                "en",
+                "rev",
+                "c",
+                "m",
+                vec![],
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        // `c.bin` still expects its own original digest but now names `a.bin`'s snapshot.
+        receipt.files[2].backup_name = receipt.files[0].backup_name.clone();
+        write_atomic(
+            &tx.receipt_path(),
+            &serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let health = crate::health::inspect_install_health(
+            &game,
+            &state,
+            crate::health::HealthCheckOptions::default(),
+        )
+        .unwrap();
+        assert!(health.receipt.unwrap().backup_errors > 0);
+
+        assert!(tx.restore_from_receipt().is_err());
+        for (name, bytes) in [
+            ("a.bin", &b"PATCHED_A"[..]),
+            ("b.bin", b"PATCHED_B"),
+            ("c.bin", b"PATCHED_C"),
+        ] {
+            assert_eq!(
+                fs::read(game.join(name)).unwrap(),
+                bytes,
+                "{name} was written"
+            );
+        }
     }
 }
