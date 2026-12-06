@@ -1,7 +1,7 @@
 use ap_core::catalog::{default_state_dir, CatalogIndex};
 use ap_core::channel::load_data_pack_file;
 use ap_core::codec::{mmap_decrypt, GameKeys};
-use ap_core::engine::{BuildDrift, PatchEngine};
+use ap_core::engine::{bundle_targets, BuildDrift, PatchEngine, PatchOptions};
 use ap_core::error::{PatchError, Result};
 use ap_core::hash::sha256_hex;
 use ap_core::health::{diff_manifest_sizes, HealthCheckOptions, OverallHealth};
@@ -959,57 +959,21 @@ fn run_inspect_targets(
         Ok(())
     };
 
-    for csv_spec in &pack.mapping.packed_csv_assets {
-        add_asset(&csv_spec.package, &csv_spec.asset)?;
-    }
-
-    if let Some(def_m) = manifests.get("default_package") {
-        let static_assets: Vec<String> = def_m
-            .manifest
-            .assets
-            .iter()
-            .filter_map(|a| vpool.get(a.path_vstring_id))
-            .filter(|path| {
-                path.ends_with(".asset")
-                    && pack
-                        .mapping
-                        .static_ui_prefixes
-                        .iter()
-                        .any(|p| path.starts_with(p))
-            })
-            .map(str::to_string)
-            .collect();
-        for asset in static_assets {
-            add_asset("default_package", &asset)?;
-        }
-    }
-
-    if !no_ui_layouts {
-        for ui in &pack.mapping.ui_layouts {
-            if !ui.bindings.is_empty() && !catalog_idx.bindings_match(&ui.bindings) {
-                continue;
-            }
-            add_asset(&ui.package, &ui.asset)?;
-        }
-    }
-
-    for omod in &pack.mapping.optional_mods {
-        if !mods.contains(&omod.feature) {
-            continue;
-        }
-        if omod.scope.as_deref().unwrap_or("current") != "current" {
-            continue;
-        }
-        add_asset(&omod.package, &omod.asset)?;
-    }
-
-    if !no_graphics {
-        for g in &pack.catalog.graphics {
-            if !g.bindings.is_empty() && !catalog_idx.bindings_match(&g.bindings) {
-                continue;
-            }
-            add_asset(&g.package, &g.asset)?;
-        }
+    let opts = PatchOptions {
+        enable_ui_layouts: !no_ui_layouts,
+        enable_graphics: !no_graphics,
+        optional_features: mods.to_vec(),
+        ..PatchOptions::default()
+    };
+    for (package, asset) in bundle_targets(
+        &pack.mapping,
+        &pack.catalog,
+        &catalog_idx,
+        manifests.get("default_package").map(|m| &m.manifest),
+        &vpool,
+        &opts,
+    ) {
+        add_asset(package, asset)?;
     }
 
     let list: Vec<String> = files.into_iter().collect();

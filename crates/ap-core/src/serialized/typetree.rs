@@ -746,7 +746,7 @@ pub fn apply_full_text_camera_hook(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::serialized::{
         parse_unity_aligned_string, SerializedObject, SerializedType, SERIALIZED_VERSION_22,
@@ -1067,7 +1067,7 @@ mod tests {
     /// GameObjects `(path_id, name, parent GameObject or 0)`; each gets RectTransform
     /// `path_id + 100`, and GameObjects whose name starts with `txt_` get a text component at
     /// `path_id + 200`.
-    fn hud_file(gos: &[(i64, &str, i64)]) -> SerializedFile {
+    pub(crate) fn hud_file(gos: &[(i64, &str, i64)]) -> SerializedFile {
         let pptr = |level: u8, name: &str| {
             vec![
                 TypeTreeNode::synthetic(level, "PPtr<Object>", name, -1, 0),

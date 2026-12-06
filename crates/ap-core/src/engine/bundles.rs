@@ -1,6 +1,9 @@
 use super::baseline::BundleWorkspace;
 use super::PatchOptions;
-use crate::catalog::{CatalogIndex, FieldKind, PatchMapping, TranslationCatalog, TypedFieldEdit};
+use crate::catalog::{
+    CatalogIndex, FieldKind, GraphicPatch, OptionalModPatch, PatchMapping, TranslationCatalog,
+    TypedFieldEdit, UiLayoutPatch,
+};
 use crate::error::{PatchError, Result};
 use crate::serialized::{
     apply_full_text_camera_hook, apply_graphic_patch_in_bundle, apply_grouped_object_edits,
@@ -9,6 +12,7 @@ use crate::serialized::{
     resolve_assetbundle_container_path_ids, SerializedFile, CLASS_MONO_BEHAVIOUR, CLASS_TEXT_ASSET,
 };
 use crate::vstring::VStringPool;
+use crate::yooasset::YooManifest;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -87,18 +91,82 @@ pub(super) fn patch_packed_csvs(
     Ok(csv_replaced)
 }
 
-pub(super) fn patch_static_ui(
-    workspace: &mut BundleWorkspace<'_>,
-    mapping: &PatchMapping,
-    vpool: &VStringPool,
+/// Every `(package, asset)` bundle an apply with `opts` may load, built from the same filters the
+/// bundle stages use. `default_manifest` is the active `default_package` manifest, which lists
+/// the static UI assets.
+pub fn bundle_targets<'a>(
+    mapping: &'a PatchMapping,
+    catalog: &'a TranslationCatalog,
     catalog_idx: &CatalogIndex,
-) -> Result<usize> {
-    let mut static_ui_replaced = 0usize;
-    let Some(def_m) = workspace.pkg_manifests.get("default_package") else {
-        return Ok(0);
-    };
-    let static_assets: Vec<String> = def_m
-        .manifest
+    default_manifest: Option<&YooManifest>,
+    vpool: &'a VStringPool,
+    opts: &PatchOptions,
+) -> Vec<(&'a str, &'a str)> {
+    let static_ui = default_manifest
+        .map(|m| static_ui_assets(m, vpool, mapping))
+        .unwrap_or_default();
+    let hide_hud_uid = opts.optional_features.iter().any(|f| f == HIDE_HUD_UID);
+    mapping
+        .packed_csv_assets
+        .iter()
+        .map(|c| (c.package.as_str(), c.asset.as_str()))
+        .chain(
+            static_ui
+                .into_iter()
+                .map(|asset| (STATIC_UI_PACKAGE, asset)),
+        )
+        .chain(
+            mapping
+                .ui_layouts
+                .iter()
+                .filter(|ui| ui_layout_active(ui, catalog_idx, opts))
+                .map(|ui| (ui.package.as_str(), ui.asset.as_str())),
+        )
+        .chain(
+            mapping
+                .optional_mods
+                .iter()
+                .filter(|m| optional_mod_active(m, opts))
+                .map(|m| (m.package.as_str(), m.asset.as_str())),
+        )
+        .chain(hide_hud_uid.then_some((HUD_ROOT_PACKAGE, HUD_ROOT_ASSET)))
+        .chain(
+            catalog
+                .graphics
+                .iter()
+                .filter(|g| opts.enable_graphics && graphic_active(g, catalog_idx))
+                .map(|g| (g.package.as_str(), g.asset.as_str())),
+        )
+        .chain(
+            mapping
+                .full_text_camera
+                .iter()
+                .filter(|_| opts.enable_full_text)
+                .flat_map(|ft| ft.assets.iter().map(|a| (ft.package.as_str(), a.as_str()))),
+        )
+        .collect()
+}
+
+fn ui_layout_active(ui: &UiLayoutPatch, catalog_idx: &CatalogIndex, opts: &PatchOptions) -> bool {
+    opts.enable_ui_layouts && (ui.bindings.is_empty() || catalog_idx.bindings_match(&ui.bindings))
+}
+
+fn optional_mod_active(omod: &OptionalModPatch, opts: &PatchOptions) -> bool {
+    opts.optional_features.contains(&omod.feature)
+        && omod.scope.as_deref().unwrap_or("current") == "current"
+}
+
+fn graphic_active(g: &GraphicPatch, catalog_idx: &CatalogIndex) -> bool {
+    g.bindings.is_empty() || catalog_idx.bindings_match(&g.bindings)
+}
+
+/// `.asset` paths in a `default_package` manifest that fall under the mapping's static UI prefixes.
+fn static_ui_assets<'a>(
+    manifest: &YooManifest,
+    vpool: &'a VStringPool,
+    mapping: &PatchMapping,
+) -> Vec<&'a str> {
+    manifest
         .assets
         .iter()
         .filter_map(|a| vpool.get(a.path_vstring_id))
@@ -109,11 +177,26 @@ pub(super) fn patch_static_ui(
                     .iter()
                     .any(|p| path.starts_with(p))
         })
+        .collect()
+}
+
+pub(super) fn patch_static_ui(
+    workspace: &mut BundleWorkspace<'_>,
+    mapping: &PatchMapping,
+    vpool: &VStringPool,
+    catalog_idx: &CatalogIndex,
+) -> Result<usize> {
+    let mut static_ui_replaced = 0usize;
+    let Some(def_m) = workspace.pkg_manifests.get(STATIC_UI_PACKAGE) else {
+        return Ok(0);
+    };
+    let static_assets: Vec<String> = static_ui_assets(&def_m.manifest, vpool, mapping)
+        .into_iter()
         .map(str::to_string)
         .collect();
 
     for asset_path in static_assets {
-        if let Some(bkey) = workspace.ensure_bundle("default_package", &asset_path, vpool)? {
+        if let Some(bkey) = workspace.ensure_bundle(STATIC_UI_PACKAGE, &asset_path, vpool)? {
             let bundle = workspace.bundle_mut(&bkey);
             let mut matched_targets = 0usize;
             for node in &mut bundle.nodes {
@@ -185,33 +268,30 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
 ) -> Result<UiAndModsOutcome> {
     let mut grouped: BTreeMap<(String, String, i64), GroupedObjectEdits> = BTreeMap::new();
 
-    if opts.enable_ui_layouts {
-        for ui in &mapping.ui_layouts {
-            if !ui.bindings.is_empty() && !catalog_idx.bindings_match(&ui.bindings) {
-                continue;
-            }
-            for obj_patch in &ui.objects {
-                merge_grouped_edits(
-                    &mut grouped,
-                    &ui.package,
-                    &ui.asset,
-                    obj_patch.path_id,
-                    obj_patch.class_id,
-                    &obj_patch.source_sha256,
-                    &obj_patch.fields,
-                    None,
-                )?;
-            }
+    for ui in mapping
+        .ui_layouts
+        .iter()
+        .filter(|ui| ui_layout_active(ui, catalog_idx, opts))
+    {
+        for obj_patch in &ui.objects {
+            merge_grouped_edits(
+                &mut grouped,
+                &ui.package,
+                &ui.asset,
+                obj_patch.path_id,
+                obj_patch.class_id,
+                &obj_patch.source_sha256,
+                &obj_patch.fields,
+                None,
+            )?;
         }
     }
 
-    for omod in &mapping.optional_mods {
-        if !opts.optional_features.contains(&omod.feature) {
-            continue;
-        }
-        if omod.scope.as_deref().unwrap_or("current") != "current" {
-            continue;
-        }
+    for omod in mapping
+        .optional_mods
+        .iter()
+        .filter(|m| optional_mod_active(m, opts))
+    {
         for obj_patch in &omod.objects {
             let normalized_fields = normalize_optional_mod_fields(&omod.feature, &obj_patch.fields);
             merge_grouped_edits(
@@ -281,7 +361,7 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
                         }
                         Err(e) => return Err(e),
                     };
-                    if spec.optional_features.contains("hide_hud_uid") {
+                    if spec.optional_features.contains(HIDE_HUD_UID) {
                         let _ = hide_text_component(&mut sf, *path_id)?;
                     }
                     matched_path_ids.insert(*path_id);
@@ -312,7 +392,7 @@ pub(super) fn patch_ui_layouts_and_optional_mods(
         }
     }
 
-    if applied_optional_features.contains("hide_hud_uid") {
+    if applied_optional_features.contains(HIDE_HUD_UID) {
         optional_mod_fields_patched += hide_baked_hud_uid(workspace, vpool)?;
     }
 
@@ -333,10 +413,11 @@ pub(super) fn patch_graphics(
 ) -> Result<(usize, HashSet<(String, usize)>)> {
     let mut graphics_replaced = 0usize;
     let mut artwork_bundles = HashSet::new();
-    for g in &catalog.graphics {
-        if !g.bindings.is_empty() && !catalog_idx.bindings_match(&g.bindings) {
-            continue;
-        }
+    for g in catalog
+        .graphics
+        .iter()
+        .filter(|g| graphic_active(g, catalog_idx))
+    {
         if let Some(bkey) = workspace.ensure_bundle(&g.package, &g.asset, vpool)? {
             let bundle = workspace.bundle_mut(&bkey);
             if apply_graphic_patch_in_bundle(bundle, g)? {
@@ -415,6 +496,8 @@ pub(super) fn patch_full_text_camera(
     Ok(())
 }
 
+const STATIC_UI_PACKAGE: &str = "default_package";
+const HIDE_HUD_UID: &str = "hide_hud_uid";
 const HUD_ROOT_PACKAGE: &str = "default_package";
 const HUD_ROOT_ASSET: &str = "Assets/ResourcesAssets/Scene/Prefab/[Game UI Root].prefab";
 
@@ -467,7 +550,7 @@ fn normalize_optional_mod_fields(feature: &str, fields: &[TypedFieldEdit]) -> Ve
         .iter()
         .cloned()
         .map(|mut edit| {
-            if feature == "hide_hud_uid"
+            if feature == HIDE_HUD_UID
                 && edit.path == "m_Enabled"
                 && edit.kind == FieldKind::Bool
                 && edit.before == serde_json::json!(1)
@@ -542,7 +625,8 @@ mod tests {
     use crate::catalog::{OptionalModPatch, TranslationCatalog, UiLayoutPatch, UnityObjectPatch};
     use crate::hash::sha256_hex;
     use crate::serialized::{
-        SerializedObject, SerializedType, TypeTreeNode, SERIALIZED_VERSION_22, TARGET_WIN64,
+        hud_file, SerializedObject, SerializedType, TypeTreeNode, SERIALIZED_VERSION_22,
+        TARGET_WIN64,
     };
     use crate::tx::TransactionManager;
     use crate::unityfs::{UnityFsBundle, UnityFsNode};
@@ -568,6 +652,150 @@ mod tests {
         // Unrelated features keep their exact mapping values untouched.
         let other = normalize_optional_mod_fields("disable_motion_blur", &fields);
         assert_eq!(other[0].after, serde_json::json!(1));
+    }
+
+    /// `inspect targets` stages fixtures from `bundle_targets`, so an apply stage must never load a
+    /// bundle outside it. Only the enumerated bundles are in memory here; any other load goes to
+    /// disk and fails, like apply on an incomplete fixture.
+    #[test]
+    fn test_hide_hud_uid_loads_only_enumerated_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let tx = TransactionManager::new(dir.path(), &dir.path().join("state"));
+        let module = "Assets/ResourcesAssets/UI/moduleNetworkInfo.prefab";
+        let vpool =
+            VStringPool::from_strings(vec![Some(module.into()), Some(HUD_ROOT_ASSET.into())], 4);
+        let gos = [
+            (1, "moduleNetworkInfo", 0),
+            (2, "txt_uid", 1),
+            (3, "txt_net", 1),
+            (4, "imgNet", 1),
+        ];
+        let sf = hud_file(&gos);
+        let label = sf.objects.iter().find(|o| o.path_id == 202).unwrap();
+        let mapping = PatchMapping {
+            schema: 1,
+            revision: "test".into(),
+            layouts: BTreeMap::new(),
+            pool_asset: String::new(),
+            table_asset: String::new(),
+            pool_self_id: 0,
+            static_ui_prefixes: vec![],
+            packed_csv_assets: vec![],
+            ui_layouts: vec![],
+            optional_mods: vec![OptionalModPatch {
+                feature: HIDE_HUD_UID.into(),
+                package: HUD_ROOT_PACKAGE.into(),
+                asset: module.into(),
+                scope: None,
+                objects: vec![UnityObjectPatch {
+                    class_id: CLASS_MONO_BEHAVIOUR,
+                    path_id: 202,
+                    source_sha256: sha256_hex(&label.data),
+                    fields: vec![TypedFieldEdit {
+                        path: "m_Enabled".into(),
+                        kind: FieldKind::Bool,
+                        before: serde_json::json!(1),
+                        after: serde_json::json!(1),
+                    }],
+                }],
+            }],
+            full_text_camera: None,
+            profiles: vec![],
+        };
+        let record = YooBundleRecord {
+            file_size: 0,
+            crc32: 0,
+            raw_fields: [0; 56],
+            pack_file_index: 0,
+            pack_offset: 0,
+        };
+        let manifest = YooManifest {
+            version: YOOASSET_VERSION.into(),
+            header_flags: [0; 11],
+            pipeline: PIPELINE_SCRIPTABLE.into(),
+            package_name: HUD_ROOT_PACKAGE.into(),
+            package_version: "1".into(),
+            package_note: String::new(),
+            assets: [module, HUD_ROOT_ASSET]
+                .iter()
+                .enumerate()
+                .map(|(i, a)| YooAssetEntry {
+                    bundle_id: i as u32,
+                    path_vstring_id: vpool.find_id(a).unwrap(),
+                    extra: [0; 4],
+                })
+                .collect(),
+            asset_deps: vec![],
+            bundles: vec![record.clone(), record],
+            bundle_deps: vec![],
+            extra_records: vec![],
+            pack_files: vec![],
+            trailing_bytes: vec![],
+        };
+        let catalog = TranslationCatalog {
+            schema: 1,
+            language: "en".into(),
+            source_locale: "jp".into(),
+            policy: String::new(),
+            minimum_engine: 0,
+            required_capabilities: vec![],
+            entries: vec![],
+            graphics: vec![],
+            normalization: None,
+            metadata: None,
+        };
+        let catalog_idx = CatalogIndex::build(&catalog, None).unwrap();
+        let opts = PatchOptions {
+            optional_features: vec![HIDE_HUD_UID.into()],
+            ..PatchOptions::default()
+        };
+
+        let mut ws = BundleWorkspace::load(&tx, dir.path(), dir.path(), None, [0u8; 16]).unwrap();
+        for (package, asset) in bundle_targets(
+            &mapping,
+            &catalog,
+            &catalog_idx,
+            Some(&manifest),
+            &vpool,
+            &opts,
+        ) {
+            let vid = vpool.find_id(asset).unwrap();
+            let bundle_id = manifest.find_asset_by_vstring_id(vid).unwrap().bundle_id as usize;
+            let node = UnityFsNode {
+                path: "CAB-hud".into(),
+                flags: 4,
+                data: sf.serialize(),
+            };
+            let bundle = UnityFsBundle::new(
+                8,
+                "5.x.x".into(),
+                "0.0.0".into(),
+                0x43,
+                None,
+                0x40,
+                131_072,
+                vec![node],
+            );
+            ws.loaded_bundles.insert(
+                (package.into(), bundle_id),
+                (usize::MAX, PathBuf::from("b.r"), bundle),
+            );
+        }
+        ws.pkg_manifests.insert(
+            HUD_ROOT_PACKAGE.into(),
+            ManifestOnDisk {
+                package_name: HUD_ROOT_PACKAGE.into(),
+                bytes_path: PathBuf::from("m.bytes"),
+                hash_path: PathBuf::from("m.hash"),
+                manifest,
+            },
+        );
+
+        let out =
+            patch_ui_layouts_and_optional_mods(&mut ws, &mapping, &vpool, &catalog_idx, &opts)
+                .unwrap();
+        // One label in the standalone prefab, one baked into `[Game UI Root].prefab`.
+        assert_eq!(out.optional_mod_fields_patched, 2);
     }
 
     #[test]

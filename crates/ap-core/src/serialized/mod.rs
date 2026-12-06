@@ -31,6 +31,8 @@ pub use text::{
 };
 pub(crate) use text::{patch_packed_startup_csv, patch_sdk_text_asset};
 pub use texture::{apply_bc3_graphic_patch, apply_graphic_patch_in_bundle};
+#[cfg(test)]
+pub(crate) use typetree::tests::hud_file;
 pub use typetree::{
     apply_full_text_camera_hook, apply_grouped_object_edits, apply_object_field_patch,
     build_cshotfix_camera_calls_payload, find_hud_uid_text_components, hide_text_component,

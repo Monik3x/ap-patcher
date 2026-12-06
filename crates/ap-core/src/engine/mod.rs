@@ -25,6 +25,7 @@ use crate::tx::{
 };
 use crate::yooasset::{discover_package_manifests, list_temp_part_files, KNOWN_YOO_PACKAGES};
 use baseline::BundleWorkspace;
+pub use bundles::bundle_targets;
 use bundles::{
     patch_full_text_camera, patch_graphics, patch_packed_csvs, patch_static_ui,
     patch_ui_layouts_and_optional_mods,

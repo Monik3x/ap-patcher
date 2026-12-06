@@ -7,6 +7,7 @@ Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` ta
 ### Fixed
 
 - **Hide HUD UID** now hides the UID on the in-game HUD. The HUD uses a copy of the network-info module built into `[Game UI Root].prefab`, which the mod never patched. The mod now hides that copy as well, and also shrinks the UID label to zero scale. Ping and signal bars are unaffected. Reapply the mod to pick up the fix.
+- `ap-patch inspect targets` now lists the archive holding `[Game UI Root].prefab` when **Hide HUD UID** is selected, so `tools/verify_client.py --full` stages a complete fixture. The command and apply now share one list of bundles to load.
 
 ## [0.8.1] - 2026-12-04
 
