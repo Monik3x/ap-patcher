@@ -2,6 +2,16 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [0.8.3] - 2026-12-06
+
+### Fixed
+
+- **Base pack channel sync.** Added `unity-duel-card-tag-bounds-v1` to the engine's supported capabilities so syncing Lani27's current `channel.json` (`crops-kibo-skills-20261205`, 74 declarative UI layouts) succeeds instead of failing with `AP-VERSION`.
+
+### Changed
+
+- **Updated verified translation source pins.** Bumped pinned upstream commits after live sync and isolated `3330236` client verification across all combinations: `kibotl` to `efb0f10f5b` (JP `3330236` text update), `kowa-lski` to `749db5d4d6`, and `ruza-lang` to `a718741869` (`ph1-st` remains at `c789971a37`, already latest).
+
 ## [0.8.2] - 2026-12-06
 
 ### Changed
