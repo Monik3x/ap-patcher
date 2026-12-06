@@ -2,12 +2,20 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
-## [Unreleased]
+## [0.8.2] - 2026-12-06
+
+### Changed
+
+- **Faster metadata decoding.** Protected `global-metadata.dat` blocks are now decoded in parallel across CPU cores with pre-resolved handler instructions, roughly halving end-to-end `apply` time with byte-identical output.
 
 ### Fixed
 
 - **Hide HUD UID** now hides the UID on the in-game HUD. The HUD uses a copy of the network-info module built into `[Game UI Root].prefab`, which the mod never patched. The mod now hides that copy as well, and also shrinks the UID label to zero scale. Ping and signal bars are unaffected. Reapply the mod to pick up the fix.
 - `ap-patch inspect targets` now lists the archive holding `[Game UI Root].prefab` when **Hide HUD UID** is selected, so `tools/verify_client.py --full` stages a complete fixture. The command and apply now share one list of bundles to load.
+- **Parser and archive bounds.** Hardened UnityFS, SerializedFile, TypeTree, LRGB table, catalog, channel, and source-pack parsers against malformed counts, overlapping object/node spans, decompression bombs, oversized LZMA dictionaries, duplicate table/archive names, and non-canonical source digests.
+- **Transaction, repair, and news-cache safety.** Rejected path traversal, non-canonical/aliased targets, duplicate restore entries, and symlink/junction-redirected `originals/` snapshots across transactions, health checks, and stale-receipt retirement; verified every record sharing a backup snapshot against its own expected SHA-256; serialized news cache recovery and publication with `Library.ap_lock`; and checked news body lengths against `i32::MAX`.
+- **UnityFS fallback & mob-distance bounds.** Prevented UnityFS LZMA fallback passes from returning a larger archive than the baseline, and rejected mob-distance increases that push the target outside `1..=1000`.
+- **GUI state consistency.** Tagged health reports with the active folder selection so late reports from an earlier folder are dropped, and kept game-update notices synced when switching back to an already-acknowledged drift.
 
 ## [0.8.1] - 2026-12-04
 
