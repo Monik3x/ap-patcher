@@ -1,10 +1,13 @@
+use crate::companion::DockView;
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::LoadedDataPack;
 use ap_core::engine::{BuildDrift, InstallStatus as CoreStatus, PatchOptions};
 use ap_core::health::{InstallHealthReport, OverallHealth};
+use ap_core::prefs::{UserPrefs, PREFS_SCHEMA};
 use ap_core::settings::{detect_game_dir, is_valid_game_dir};
 use ap_core::sources::{default_source_pack_path, TranslationSourceId};
 use ap_core::tx::{RECEIPT_FILENAME, REPAIR_JOURNAL_FILENAME, TRANSACTION_FILENAME};
+use ap_core::updater::{ReleaseInfo, UpdateCheckResult};
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +19,7 @@ pub enum Tab {
     Translation,
     Mods,
     Diagnostics,
+    Companion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +56,7 @@ pub enum PathField {
     GameDir,
     DataZip,
     LangPack,
+    LauncherExe,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +75,15 @@ pub enum OverlaySelection {
         synced_path: Option<PathBuf>,
     },
     Custom(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(ReleaseInfo),
+    Failed(String),
 }
 
 pub enum WorkerMsg {
@@ -101,6 +115,13 @@ pub enum WorkerMsg {
         path: PathBuf,
     },
     PickerCanceled,
+    UpdateCheck(Result<UpdateCheckResult, String>),
+    UpdateCheckDone,
+    /// The self-update swapped files in place; `exe_path` is the new copy of this executable.
+    UpdateReadyToRestart {
+        exe_path: PathBuf,
+        version: String,
+    },
     Done,
 }
 
@@ -132,10 +153,17 @@ pub fn send_msg<R: RepaintSink>(tx: &Sender<WorkerMsg>, sink: &R, msg: WorkerMsg
     sink.request_repaint();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardKind {
+    Task,
+    Status,
+    UpdateCheck,
+}
+
 pub struct DoneGuard<R: RepaintSink> {
     tx: Sender<WorkerMsg>,
     sink: R,
-    status_only: bool,
+    kind: GuardKind,
 }
 
 impl<R: RepaintSink> DoneGuard<R> {
@@ -143,7 +171,7 @@ impl<R: RepaintSink> DoneGuard<R> {
         Self {
             tx,
             sink,
-            status_only: false,
+            kind: GuardKind::Task,
         }
     }
 
@@ -151,7 +179,15 @@ impl<R: RepaintSink> DoneGuard<R> {
         Self {
             tx,
             sink,
-            status_only: true,
+            kind: GuardKind::Status,
+        }
+    }
+
+    pub fn update_check(tx: Sender<WorkerMsg>, sink: R) -> Self {
+        Self {
+            tx,
+            sink,
+            kind: GuardKind::UpdateCheck,
         }
     }
 }
@@ -164,23 +200,26 @@ impl<R: RepaintSink> Drop for DoneGuard<R> {
                 &self.sink,
                 WorkerMsg::Log("Background operation panicked unexpectedly.".into()),
             );
-            if self.status_only {
-                send_msg(
+            match self.kind {
+                GuardKind::Task => {}
+                GuardKind::Status => send_msg(
                     &self.tx,
                     &self.sink,
                     WorkerMsg::Status(Err("Status inspection was interrupted.".into())),
-                );
+                ),
+                GuardKind::UpdateCheck => send_msg(
+                    &self.tx,
+                    &self.sink,
+                    WorkerMsg::UpdateCheck(Err("Update check was interrupted.".into())),
+                ),
             }
         }
-        send_msg(
-            &self.tx,
-            &self.sink,
-            if self.status_only {
-                WorkerMsg::StatusDone
-            } else {
-                WorkerMsg::Done
-            },
-        );
+        let done = match self.kind {
+            GuardKind::Task => WorkerMsg::Done,
+            GuardKind::Status => WorkerMsg::StatusDone,
+            GuardKind::UpdateCheck => WorkerMsg::UpdateCheckDone,
+        };
+        send_msg(&self.tx, &self.sink, done);
     }
 }
 
@@ -244,22 +283,61 @@ pub struct AppState {
     pub busy: Option<BusyTask>,
     pub picker_active: bool,
     pub closing: bool,
+    pub auto_check_updates: bool,
+    pub auto_sync_and_patch_on_attach: bool,
+    pub launcher_exe: String,
+    /// Mirrors the Windows `Run` entry for the `--watch` process.
+    pub auto_attach_enabled: bool,
+    pub update_status: UpdateState,
+    update_check_pending: bool,
+    checking_update: bool,
+    /// Set once a self-update installed a new executable that should replace this process.
+    pub pending_restart: Option<PathBuf>,
+    pub attach_mode: bool,
+    pub launcher_attached: bool,
+    pub dock_view: DockView,
+    pub auto_patch_triggered: bool,
+    prefs_path: Option<PathBuf>,
+    last_saved_prefs: Option<UserPrefs>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn absolutize_path(raw: &str, base: Option<&Path>) -> Option<String> {
+    let trimmed = non_empty(raw)?;
+    let path = Path::new(&trimmed);
+    if path.is_absolute() {
+        return Some(trimmed);
+    }
+    let resolved = base
+        .map(|dir| dir.join(path))
+        .or_else(|| std::env::current_dir().ok().map(|dir| dir.join(path)))
+        .unwrap_or_else(|| path.to_path_buf());
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
 fn default_data_zip_path() -> String {
     let cwd_candidate = PathBuf::from("english-data.zip");
     if cwd_candidate.is_file() {
-        return cwd_candidate.to_string_lossy().into_owned();
+        return std::env::current_dir()
+            .map(|dir| dir.join(&cwd_candidate))
+            .unwrap_or(cwd_candidate)
+            .to_string_lossy()
+            .into_owned();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let exe_candidate = dir.join("english-data.zip");
-            if exe_candidate.is_file() {
-                return exe_candidate.to_string_lossy().into_owned();
-            }
-        }
+    if let Some(dir) = exe_dir() {
+        return dir.join("english-data.zip").to_string_lossy().into_owned();
     }
     "english-data.zip".into()
 }
@@ -267,15 +345,29 @@ fn default_data_zip_path() -> String {
 impl Default for AppState {
     fn default() -> Self {
         let mut log_text = String::from("Azur Promilia Open-Source Patcher ready.");
-        let game_dir = match detect_game_dir() {
-            Some(p) => {
+        let prefs_path = ap_core::prefs::default_prefs_path();
+        let mut prefs = match prefs_path.as_deref().map(ap_core::prefs::load_prefs) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                log_text.push_str(&format!("\nIgnoring unreadable preferences: {e}"));
+                UserPrefs::default()
+            }
+            None => UserPrefs::default(),
+        };
+        if prefs.game_dir.as_deref().and_then(non_empty).is_none() {
+            if let Some(p) = detect_game_dir() {
                 let s = p.to_string_lossy().into_owned();
                 log_text.push_str(&format!("\nAuto-detected game folder: {s}"));
-                s
+                prefs.game_dir = Some(s);
             }
-            None => String::new(),
+        }
+        let fallback_dir = exe_dir();
+        prefs.data_zip = match prefs.data_zip.as_deref().and_then(non_empty) {
+            Some(existing) => absolutize_path(&existing, fallback_dir.as_deref()),
+            None => Some(default_data_zip_path()),
         };
-        let mut state = Self::new_headless(game_dir, default_data_zip_path());
+        let mut state = Self::from_prefs(prefs, prefs_path);
+        state.auto_attach_enabled = crate::companion::is_startup_watcher_enabled();
         state.log_text = log_text;
         state
     }
@@ -342,9 +434,160 @@ impl AppState {
             busy: None,
             picker_active: false,
             closing: false,
+            auto_check_updates: false,
+            auto_sync_and_patch_on_attach: false,
+            launcher_exe: String::new(),
+            auto_attach_enabled: false,
+            update_status: UpdateState::Idle,
+            update_check_pending: false,
+            checking_update: false,
+            pending_restart: None,
+            attach_mode: false,
+            launcher_attached: false,
+            dock_view: DockView::Bar,
+            auto_patch_triggered: false,
+            prefs_path: None,
+            last_saved_prefs: None,
             tx,
             rx,
         }
+    }
+
+    /// Build state from persisted preferences. `prefs_path` is where later changes are saved;
+    /// `None` keeps the state in memory only.
+    pub fn from_prefs(prefs: UserPrefs, prefs_path: Option<PathBuf>) -> Self {
+        let game_dir = prefs
+            .game_dir
+            .as_deref()
+            .and_then(non_empty)
+            .unwrap_or_default();
+        let data_zip = prefs
+            .data_zip
+            .as_deref()
+            .and_then(non_empty)
+            .unwrap_or_else(|| "english-data.zip".into());
+        let mut state = Self::new_headless(game_dir, data_zip);
+
+        let o = prefs.patch_options;
+        state.enable_ui_layouts = o.enable_ui_layouts;
+        state.enable_graphics = o.enable_graphics;
+        state.enable_full_text = o.enable_full_text;
+        state.enable_news_cache = o.enable_news_cache;
+        state.async_shaders = o.async_shaders;
+        state.disable_taa = o.disable_taa;
+        state.mob_distance_enabled = o.mob_distance_increase.is_some();
+        state.mob_distance_delta = o.mob_distance_increase.unwrap_or(0);
+        state.selected_features = o.optional_features.into_iter().collect();
+
+        state.selected_source = prefs.selected_source;
+        state.selected_language = if prefs
+            .selected_source
+            .supports_language(&prefs.selected_language)
+        {
+            prefs.selected_language
+        } else {
+            prefs.selected_source.default_language().to_string()
+        };
+        state.sync_overlay_path_from_selection();
+        if let Some(custom) = prefs.custom_overlay_path.as_deref().and_then(non_empty) {
+            state.set_custom_overlay_path(custom);
+        }
+
+        state.launcher_exe = prefs.launcher_exe.unwrap_or_default();
+        state.auto_check_updates = prefs.auto_check_updates;
+        state.update_check_pending = prefs.auto_check_updates;
+        state.auto_sync_and_patch_on_attach = prefs.auto_sync_and_patch_on_attach;
+        state.prefs_path = prefs_path;
+        state.last_saved_prefs = Some(state.to_prefs());
+        state
+    }
+
+    pub fn to_prefs(&self) -> UserPrefs {
+        UserPrefs {
+            schema: PREFS_SCHEMA,
+            game_dir: absolutize_path(&self.game_dir, None),
+            launcher_exe: absolutize_path(&self.launcher_exe, None),
+            data_zip: absolutize_path(&self.data_zip, None),
+            selected_source: self.selected_source,
+            selected_language: self.selected_language.clone(),
+            custom_overlay_path: match &self.overlay_selection {
+                OverlaySelection::Custom(p) => absolutize_path(&p.to_string_lossy(), None),
+                _ => None,
+            },
+            patch_options: self.current_options(),
+            auto_check_updates: self.auto_check_updates,
+            auto_sync_and_patch_on_attach: self.auto_sync_and_patch_on_attach,
+        }
+    }
+
+    /// Persist preferences unconditionally, e.g. before handing off to a background watcher whose
+    /// working directory may differ from the current process.
+    pub fn force_save_prefs(&mut self) {
+        self.last_saved_prefs = None;
+        self.save_prefs();
+    }
+
+    /// Persist preferences when they differ from the last saved copy; cheap to call every frame.
+    pub fn save_prefs(&mut self) {
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = self.to_prefs();
+        if self.last_saved_prefs.as_ref() == Some(&prefs) {
+            return;
+        }
+        if let Err(e) = ap_core::prefs::save_prefs(&path, &prefs) {
+            self.log(format!(
+                "Could not save preferences to {}: {e}",
+                path.display()
+            ));
+        }
+        // Remember the attempt either way so a failing disk is not retried every frame.
+        self.last_saved_prefs = Some(prefs);
+    }
+
+    /// Start a background update check unless one is running or the window is closing.
+    /// Does not mark the app busy: checks never touch the game or the install.
+    pub fn begin_update_check(&mut self) -> bool {
+        if self.checking_update || self.closing {
+            return false;
+        }
+        self.checking_update = true;
+        self.update_check_pending = false;
+        self.update_status = UpdateState::Checking;
+        true
+    }
+
+    pub fn update_check_pending(&self) -> bool {
+        self.update_check_pending
+    }
+
+    pub fn is_checking_update(&self) -> bool {
+        self.checking_update
+    }
+
+    /// The restart target once the self-update task and any active status refresh have finished,
+    /// unless the user is closing.
+    pub fn take_restart_request(&mut self) -> Option<PathBuf> {
+        if self.is_busy() || self.refreshing_status || self.closing {
+            return None;
+        }
+        let target = self.pending_restart.take()?;
+        self.status_pending = false;
+        Some(target)
+    }
+
+    /// Auto-patch on attach only from a clean, freshly inspected stock install once the dock
+    /// thread has confirmed a live launcher window; anything needing a decision waits for the user.
+    pub fn should_auto_patch_on_attach(&self) -> bool {
+        self.attach_mode
+            && self.launcher_attached
+            && self.auto_sync_and_patch_on_attach
+            && !self.auto_patch_triggered
+            && self.valid_game_dir
+            && self.install_status == InstallStatus::Stock
+            && self.summary.is_some()
+            && !self.actions_blocked()
     }
 
     pub fn sender(&self) -> Sender<WorkerMsg> {
@@ -796,15 +1039,49 @@ impl AppState {
                             self.set_custom_overlay_path(s.clone());
                             self.log(format!("Selected custom overlay pack: {s}"));
                         }
+                        PathField::LauncherExe => {
+                            self.launcher_exe = s.clone();
+                            self.log(format!("Selected launcher: {s}"));
+                        }
                     }
                 }
                 WorkerMsg::PickerCanceled => {
                     self.picker_active = false;
                 }
+                WorkerMsg::UpdateCheck(result) => {
+                    self.update_status = match result {
+                        Ok(UpdateCheckResult::UpToDate { latest, .. }) => {
+                            UpdateState::UpToDate(latest)
+                        }
+                        Ok(UpdateCheckResult::UpdateAvailable { release, .. }) => {
+                            self.log(format!(
+                                "Patcher update available: v{} ({})",
+                                release.version, release.html_url
+                            ));
+                            UpdateState::Available(release)
+                        }
+                        Err(e) => {
+                            self.log(format!("Update check failed: {e}"));
+                            UpdateState::Failed(e)
+                        }
+                    };
+                }
+                WorkerMsg::UpdateCheckDone => {
+                    self.checking_update = false;
+                    if self.update_status == UpdateState::Checking {
+                        self.update_status = UpdateState::Idle;
+                    }
+                }
+                WorkerMsg::UpdateReadyToRestart { exe_path, version } => {
+                    self.log(format!("Patcher v{version} installed; restarting..."));
+                    self.pending_restart = Some(exe_path);
+                }
                 WorkerMsg::Done => {
                     self.busy = None;
                     self.refresh_install_status();
-                    self.status_pending = self.valid_game_dir;
+                    if self.pending_restart.is_none() {
+                        self.status_pending = self.valid_game_dir;
+                    }
                     if self.closing && !self.refreshing_status {
                         should_close = true;
                     }
@@ -1414,5 +1691,277 @@ mod tests {
         assert_eq!(state.extra_mods_count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stub_game_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ap-gui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("AzurPromiliaJP_Data")).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub").unwrap();
+        dir
+    }
+
+    fn inspect_stub(dir: &Path) -> CoreStatus {
+        use ap_core::engine::PatchEngine;
+        let mut status = PatchEngine::new(dir, default_state_dir(dir))
+            .inspect_status()
+            .unwrap();
+        status.manifest_errors.clear();
+        status
+    }
+
+    fn publish_status(state: &mut AppState, base: &CoreStatus, drift: BuildDrift) {
+        let mut status = base.clone();
+        status.build_drift = drift;
+        state.status_pending = true;
+        assert!(state.begin_status_refresh());
+        let tx = state.sender();
+        tx.send(WorkerMsg::Status(Ok(Box::new(InstallSummary {
+            status,
+            backups: Ok((0, 0)),
+        }))))
+        .unwrap();
+        drop(DoneGuard::status(tx, NoopRepaint));
+        state.drain_messages();
+    }
+
+    fn sample_release() -> ReleaseInfo {
+        ap_core::updater::parse_release_redirect_url(
+            "https://github.com/Monik3x/ap-patcher/releases/tag/v99.0.0",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prefs_roundtrip_through_app_state() {
+        let tmp = std::env::temp_dir().join(format!("ap-gui-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let path = tmp.join("prefs.json");
+        let prefs = UserPrefs {
+            game_dir: Some("C:/Games/AZUPRO_JP".into()),
+            launcher_exe: Some("C:/Games/AZUPRO_JP_Gamelauncher/AZUPRO_JP_Gamelauncher.exe".into()),
+            data_zip: Some(tmp.join("english-data.zip").to_string_lossy().into_owned()),
+            selected_source: TranslationSourceId::KiboTl,
+            selected_language: "ru".into(),
+            patch_options: PatchOptions {
+                disable_taa: true,
+                mob_distance_increase: Some(30),
+                optional_features: vec!["hide_hud_uid".into()],
+                ..PatchOptions::default()
+            },
+            auto_check_updates: false,
+            auto_sync_and_patch_on_attach: true,
+            ..UserPrefs::default()
+        };
+        let mut state = AppState::from_prefs(prefs.clone(), Some(path.clone()));
+        assert_eq!(state.to_prefs(), prefs);
+        assert_eq!(state.selected_source, TranslationSourceId::KiboTl);
+        assert_eq!(state.selected_language, "ru");
+        assert!(state.disable_taa && state.mob_distance_enabled);
+        assert_eq!(state.mob_distance_delta, 30);
+        assert!(state.auto_sync_and_patch_on_attach);
+        assert!(!state.update_check_pending());
+
+        // Unchanged state is not written by save_prefs, while force_save_prefs writes immediately
+        // so handoff/watcher processes inherit resolved absolute paths.
+        state.save_prefs();
+        assert!(!path.exists());
+        state.force_save_prefs();
+        assert!(path.is_file());
+        state.async_shaders = true;
+        state.set_custom_overlay_path("custom.gz".into());
+        state.save_prefs();
+        let saved = ap_core::prefs::load_prefs(&path).unwrap();
+        assert_eq!(saved, state.to_prefs());
+        assert!(saved.patch_options.async_shaders);
+        let saved_overlay = saved.custom_overlay_path.as_deref().unwrap();
+        assert!(Path::new(saved_overlay).is_absolute());
+        assert!(saved_overlay.ends_with("custom.gz"));
+
+        let reloaded = AppState::from_prefs(saved, None);
+        assert!(reloaded.is_custom_overlay());
+        assert!(reloaded.async_shaders);
+
+        // Default data zip resolves to an absolute path so startup watchers never depend on cwd.
+        assert!(Path::new(&default_data_zip_path()).is_absolute());
+
+        // Headless state never writes preferences.
+        let mut headless = AppState::new_headless(String::new(), "english-data.zip".into());
+        headless.disable_taa = true;
+        headless.save_prefs();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_check_runs_in_background_and_survives_worker_panic() {
+        let mut state = AppState::new_headless(String::new(), "english-data.zip".into());
+        assert!(state.begin_update_check());
+        assert!(!state.begin_update_check(), "only one check at a time");
+        assert_eq!(state.update_status, UpdateState::Checking);
+        assert!(!state.is_busy() && !state.actions_blocked());
+
+        let tx = state.sender();
+        let release = sample_release();
+        let result = UpdateCheckResult::UpdateAvailable {
+            current: "0.8.3".into(),
+            release: release.clone(),
+        };
+        thread::spawn(move || {
+            let _guard = DoneGuard::update_check(tx.clone(), NoopRepaint);
+            send_msg(&tx, &NoopRepaint, WorkerMsg::UpdateCheck(Ok(result)));
+        })
+        .join()
+        .unwrap();
+        assert!(!state.drain_messages().should_close);
+        assert_eq!(state.update_status, UpdateState::Available(release));
+        assert!(!state.is_checking_update());
+
+        assert!(state.begin_update_check());
+        let tx = state.sender();
+        assert!(thread::spawn(move || {
+            let _guard = DoneGuard::update_check(tx, NoopRepaint);
+            panic!("simulated update check panic");
+        })
+        .join()
+        .is_err());
+        state.drain_messages();
+        assert!(matches!(state.update_status, UpdateState::Failed(_)));
+        assert!(!state.is_checking_update());
+        assert!(!state.is_busy());
+        assert!(state
+            .log_text
+            .contains("Background operation panicked unexpectedly."));
+
+        // A check never delays closing, and none starts once closing.
+        assert_eq!(state.handle_close_request(), CloseAction::AllowClose);
+        assert!(!state.begin_update_check());
+    }
+
+    #[test]
+    fn close_during_self_update_is_sticky_and_skips_restart() {
+        let mut state = AppState::new_headless(String::new(), "english-data.zip".into());
+        assert!(state.begin_task("Updating Patcher", "Downloading..."));
+        assert_eq!(state.handle_close_request(), CloseAction::CancelClose);
+
+        let tx = state.sender();
+        tx.send(WorkerMsg::UpdateReadyToRestart {
+            exe_path: PathBuf::from("ap-patch-gui.exe"),
+            version: "99.0.0".into(),
+        })
+        .unwrap();
+        assert!(state.take_restart_request().is_none(), "busy");
+        drop(DoneGuard::new(tx, NoopRepaint));
+        assert!(state.drain_messages().should_close);
+        assert!(state.closing && state.actions_blocked());
+        assert!(state.pending_restart.is_some());
+        assert!(
+            state.take_restart_request().is_none(),
+            "a user close wins over the update restart"
+        );
+
+        // Without a pending close, the restart waits for any active status refresh and suppresses
+        // queuing a new refresh on Done.
+        let dir = stub_game_dir("restart-wait");
+        let mut state =
+            AppState::new_headless(dir.display().to_string(), "english-data.zip".into());
+        assert!(state.begin_status_refresh());
+        assert!(state.begin_task("Updating Patcher", "Downloading..."));
+        let tx = state.sender();
+        tx.send(WorkerMsg::UpdateReadyToRestart {
+            exe_path: PathBuf::from("ap-patch-gui.exe"),
+            version: "99.0.0".into(),
+        })
+        .unwrap();
+        drop(DoneGuard::new(tx.clone(), NoopRepaint));
+        assert!(!state.drain_messages().should_close);
+        assert!(
+            state.take_restart_request().is_none(),
+            "waits for active status refresh before spawning replacement"
+        );
+        assert!(
+            !state.status_pending,
+            "Done must not queue another status refresh once a restart is pending"
+        );
+        drop(DoneGuard::status(tx, NoopRepaint));
+        assert!(!state.drain_messages().should_close);
+        assert_eq!(
+            state.take_restart_request(),
+            Some(PathBuf::from("ap-patch-gui.exe"))
+        );
+        assert_eq!(state.take_restart_request(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_patch_on_attach_fires_only_for_inspected_stock_installs() {
+        let dir = stub_game_dir("auto-patch");
+        let base = inspect_stub(&dir);
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        state.attach_mode = true;
+        state.auto_sync_and_patch_on_attach = true;
+        assert_eq!(state.install_status, InstallStatus::Stock);
+        assert!(
+            !state.should_auto_patch_on_attach(),
+            "status must be inspected first"
+        );
+
+        publish_status(&mut state, &base, BuildDrift::Stock);
+        assert_eq!(state.install_status, InstallStatus::Stock);
+        assert!(
+            !state.should_auto_patch_on_attach(),
+            "must not auto-patch until a live launcher window is observed"
+        );
+
+        state.launcher_attached = true;
+        assert!(state.should_auto_patch_on_attach());
+
+        state.attach_mode = false;
+        assert!(!state.should_auto_patch_on_attach());
+        state.attach_mode = true;
+        state.auto_sync_and_patch_on_attach = false;
+        assert!(!state.should_auto_patch_on_attach());
+        state.auto_sync_and_patch_on_attach = true;
+        assert!(state.begin_task("Other", "busy"));
+        assert!(!state.should_auto_patch_on_attach());
+        send_msg(&state.sender(), &NoopRepaint, WorkerMsg::Done);
+        state.drain_messages();
+        publish_status(&mut state, &base, BuildDrift::Stock);
+        assert!(state.should_auto_patch_on_attach());
+        state.auto_patch_triggered = true;
+        assert!(
+            !state.should_auto_patch_on_attach(),
+            "fires once per attach"
+        );
+        state.auto_patch_triggered = false;
+
+        publish_status(
+            &mut state,
+            &base,
+            BuildDrift::GameUpdated {
+                assembly_changed: true,
+                changed_packages: vec![],
+            },
+        );
+        assert_eq!(state.install_status, InstallStatus::GameUpdated);
+        assert!(!state.should_auto_patch_on_attach());
+
+        let state_dir = default_state_dir(&dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join(RECEIPT_FILENAME), b"{}").unwrap();
+        state.refresh_valid_game_dir();
+        publish_status(&mut state, &base, BuildDrift::Aligned);
+        assert_eq!(state.install_status, InstallStatus::Patched);
+        assert!(!state.should_auto_patch_on_attach());
+
+        std::fs::write(state_dir.join(TRANSACTION_FILENAME), b"{}").unwrap();
+        state.refresh_valid_game_dir();
+        assert_eq!(state.install_status, InstallStatus::Interrupted);
+        assert!(!state.should_auto_patch_on_attach());
+
+        let mut invalid = AppState::new_headless(String::new(), String::new());
+        invalid.attach_mode = true;
+        invalid.auto_sync_and_patch_on_attach = true;
+        assert!(!invalid.should_auto_patch_on_attach());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

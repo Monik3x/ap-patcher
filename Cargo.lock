@@ -268,7 +268,10 @@ version = "0.8.3"
 dependencies = [
  "ap-core",
  "eframe",
+ "raw-window-handle",
  "rfd",
+ "windows-sys 0.59.0",
+ "winreg",
 ]
 
 [[package]]

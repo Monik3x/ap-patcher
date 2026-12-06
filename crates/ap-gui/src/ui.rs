@@ -1,5 +1,7 @@
+pub mod companion;
 mod diagnostics;
-use crate::state::{AppState, InstallStatus, PathField, Tab};
+use crate::companion::DockView;
+use crate::state::{AppState, InstallStatus, PathField, Tab, UpdateState};
 use crate::theme::{self, palette, Tone};
 use crate::worker;
 use ap_core::catalog::KNOWN_MOD_FEATURES;
@@ -38,9 +40,63 @@ pub fn render_top_bar(state: &mut AppState, ctx: &egui::Context) {
                     state.tab = Tab::Diagnostics;
                 }
 
+                if theme::nav_tab(ui, state.tab == Tab::Companion, "Launcher", None).clicked() {
+                    state.tab = Tab::Companion;
+                }
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let blocked = state.actions_blocked();
+                    if state.attach_mode {
+                        if theme::quiet_button(ui, true, "×")
+                            .on_hover_text("Close the launcher companion")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if theme::quiet_button(ui, true, "Collapse").clicked() {
+                            state.dock_view = DockView::Bar;
+                        }
+                    } else {
+                        let dock = theme::quiet_button(ui, !blocked, "Dock to Launcher");
+                        if dock.clicked() {
+                            worker::dock_to_launcher(state, ctx);
+                        } else if blocked {
+                            dock.on_disabled_hover_text("Available when no task is running.");
+                        }
+                    }
+
+                    if let UpdateState::Available(rel) = &state.update_status {
+                        let label = format!("Update v{}", rel.version);
+                        if theme::accent_surface_button(ui, !blocked, &label).clicked() {
+                            worker::start_self_update(state, ctx);
+                        }
+                    } else {
+                        let version = theme::quiet_button(
+                            ui,
+                            !state.is_checking_update(),
+                            concat!("v", env!("CARGO_PKG_VERSION")),
+                        )
+                        .on_hover_text(companion::update_status_text(state));
+                        if version.clicked() {
+                            worker::start_check_updates(state, ctx);
+                        }
+                    }
+
                     let (label, tone) = diagnostics::status_badge(state.install_status);
                     theme::status_badge(ui, label, tone);
+
+                    if state.attach_mode {
+                        // The companion window is frameless; empty top-bar space moves it.
+                        let rest = ui.available_rect_before_wrap();
+                        let drag = ui.interact(
+                            rest,
+                            ui.id().with("companion_drag"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if drag.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                    }
                 });
             });
             theme::panel_edge_stroke(ui, false);
@@ -187,6 +243,7 @@ pub fn render_central_panel(state: &mut AppState, ctx: &egui::Context) {
             .show(ui, |ui| match state.tab {
                 Tab::Translation => render_translation_tab(state, ctx, ui, busy, valid_game),
                 Tab::Mods => render_mods_tab(state, ui, busy),
+                Tab::Companion => companion::render_launcher_tab(state, ctx, ui, busy),
                 Tab::Diagnostics => unreachable!(),
             });
     });

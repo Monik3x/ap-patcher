@@ -1,22 +1,29 @@
+use crate::companion;
 use crate::state::{
-    send_msg, AppState, DiagnosticAction, DoneGuard, HealthSnapshot, InstallSummary, PathField,
-    PickerGuard, WorkerMsg,
+    send_msg, AppState, DiagnosticAction, DoneGuard, HealthSnapshot, InstallStatus, InstallSummary,
+    OverlaySelection, PathField, PickerGuard, UpdateState, WorkerMsg,
 };
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::{
     download_data_pack, fetch_channel, load_data_pack_file, LoadedDataPack, DEFAULT_CHANNEL_URL,
 };
-use ap_core::engine::PatchEngine;
+use ap_core::engine::{PatchEngine, PatchOptions};
 use ap_core::health::ArchiveIssueKind;
 use ap_core::news::verify_live_news;
 use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
+use ap_core::settings::detect_launcher_exe;
 use ap_core::sources::{
-    load_overlay_file, sync_source_with_progress, TranslationSourceId, UpstreamRevision,
+    load_overlay_file, sync_source_with_progress, TranslationOverlay, TranslationSourceId,
+    UpstreamRevision,
+};
+use ap_core::updater::{
+    apply_release_zip_to_dir, check_latest_release, download_and_verify_release, GUI_EXE_NAME,
 };
 use eframe::egui;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::thread;
 
 fn load_and_validate_pack(path: &Path) -> Result<(LoadedDataPack, DataPackSummary), String> {
@@ -46,6 +53,10 @@ pub fn spawn_path_picker(state: &mut AppState, ctx: &egui::Context, field: PathF
             .parent()
             .filter(|p| p.is_dir())
             .map(Path::to_path_buf),
+        PathField::LauncherExe => PathBuf::from(state.launcher_exe.trim())
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf),
     };
 
     thread::spawn(move || {
@@ -72,6 +83,15 @@ pub fn spawn_path_picker(state: &mut AppState, ctx: &egui::Context, field: PathF
                 let mut d = rfd::FileDialog::new()
                     .set_title("Select Translation Overlay Pack (.gz)")
                     .add_filter("Translation Overlay Pack", &["gz"]);
+                if let Some(dir) = initial_dir {
+                    d = d.set_directory(dir);
+                }
+                d.pick_file()
+            }
+            PathField::LauncherExe => {
+                let mut d = rfd::FileDialog::new()
+                    .set_title("Select AZUPRO_JP_Gamelauncher.exe")
+                    .add_filter("Yostar Launcher", &["exe"]);
                 if let Some(dir) = initial_dir {
                     d = d.set_directory(dir);
                 }
@@ -296,6 +316,120 @@ pub fn start_sync_selected_source(state: &mut AppState, ctx: &egui::Context) {
     });
 }
 
+fn send_progress(tx: &Sender<WorkerMsg>, ctx: &egui::Context, fraction: f32, detail: String) {
+    send_msg(
+        tx,
+        ctx,
+        WorkerMsg::Progress {
+            fraction: Some(fraction),
+            detail,
+        },
+    );
+}
+
+fn log_pack_loaded(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    path: &Path,
+    pack: &LoadedDataPack,
+    summary: DataPackSummary,
+) {
+    send_msg(
+        tx,
+        ctx,
+        WorkerMsg::Log(format!(
+            "Loaded {} ({} entries, {} graphics, {} UI layouts, {} optional mods)",
+            path.display(),
+            summary.total_entries,
+            summary.graphics_count,
+            summary.ui_layouts_count,
+            summary.optional_mods_count
+        )),
+    );
+    send_msg(
+        tx,
+        ctx,
+        WorkerMsg::PackLoaded {
+            pack: Box::new(pack.clone()),
+            summary,
+        },
+    );
+}
+
+/// Load the overlay and apply the patch; `scale` maps engine progress into the caller's range.
+fn run_apply(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    game: &Path,
+    pack: &LoadedDataPack,
+    overlay_path: Option<PathBuf>,
+    opts: &PatchOptions,
+    scale: impl Fn(f32) -> f32,
+) {
+    let overlay = match overlay_path {
+        None => None,
+        Some(path) => match load_overlay_file(&path) {
+            Ok(p) => {
+                send_msg(
+                    tx,
+                    ctx,
+                    WorkerMsg::Log(format!("Using overlay: {}", p.describe())),
+                );
+                Some(p)
+            }
+            Err(e) => {
+                send_msg(
+                    tx,
+                    ctx,
+                    WorkerMsg::Log(format!("Failed to load overlay pack: {e}")),
+                );
+                return;
+            }
+        },
+    };
+
+    let state_dir = default_state_dir(game);
+    let engine = PatchEngine::new(game, &state_dir);
+
+    match engine.apply_with_overlay_and_progress(pack, overlay.as_ref(), opts, |ev| {
+        send_progress(tx, ctx, scale(ev.fraction), ev.message);
+    }) {
+        Ok(rep) => {
+            if rep.ui_layout_objects_skipped > 0 || rep.ui_layout_assets_missing > 0 {
+                send_msg(
+                    tx,
+                    ctx,
+                    WorkerMsg::Log(format!(
+                        "UI layouts: {} objects skipped, {} assets missing.",
+                        rep.ui_layout_objects_skipped, rep.ui_layout_assets_missing
+                    )),
+                );
+            }
+            send_msg(
+                tx,
+                ctx,
+                WorkerMsg::Log(format!(
+                    "Patch applied ({} [{}])! Gameplay {}/{}, StaticUI {}, Startup {}, CSV {}, SDK {}, UI fields {}, Mod fields {}, Graphics {}, TAA {}, Files {}",
+                    rep.source,
+                    rep.language,
+                    rep.gameplay_replaced,
+                    rep.gameplay_total,
+                    rep.static_ui_replaced,
+                    rep.startup_replaced,
+                    rep.csv_replaced,
+                    rep.sdk_replaced,
+                    rep.ui_layout_fields_patched,
+                    rep.optional_mod_fields_patched,
+                    rep.graphics_replaced,
+                    rep.taa_disabled,
+                    rep.files_committed
+                )),
+            )
+        }
+        Err(e) => send_msg(tx, ctx, WorkerMsg::Log(format!("Apply failed: {e}"))),
+    }
+}
+
 pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
     let overlay_path = match state.resolve_apply_overlay() {
         Ok(p) => p,
@@ -320,36 +454,15 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
         let pack = match existing_pack {
             Some(p) => p,
             None => {
-                send_msg(
+                send_progress(
                     &tx,
                     &ctx,
-                    WorkerMsg::Progress {
-                        fraction: Some(0.01),
-                        detail: format!("Loading {}...", data_zip.display()),
-                    },
+                    0.01,
+                    format!("Loading {}...", data_zip.display()),
                 );
                 match load_and_validate_pack(&data_zip) {
                     Ok((p, summary)) => {
-                        send_msg(
-                            &tx,
-                            &ctx,
-                            WorkerMsg::Log(format!(
-                                "Loaded {} ({} entries, {} graphics, {} UI layouts, {} optional mods)",
-                                data_zip.display(),
-                                summary.total_entries,
-                                summary.graphics_count,
-                                summary.ui_layouts_count,
-                                summary.optional_mods_count
-                            )),
-                        );
-                        send_msg(
-                            &tx,
-                            &ctx,
-                            WorkerMsg::PackLoaded {
-                                pack: Box::new(p.clone()),
-                                summary,
-                            },
-                        );
+                        log_pack_loaded(&tx, &ctx, &data_zip, &p, summary);
                         p
                     }
                     Err(msg) => {
@@ -359,78 +472,224 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
                 }
             }
         };
+        run_apply(&tx, &ctx, &game, &pack, overlay_path, &opts, |f| f);
+    });
+}
 
-        let overlay = match overlay_path {
-            None => None,
-            Some(path) => match load_overlay_file(&path) {
-                Ok(p) => {
-                    send_msg(
-                        &tx,
-                        &ctx,
-                        WorkerMsg::Log(format!("Using overlay: {}", p.describe())),
-                    );
+/// Make sure the base pack matches the published channel, downloading it when missing or stale.
+/// Falls back to the local copy when GitHub is unreachable.
+fn ensure_base_pack(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    data_zip: &Path,
+    existing: Option<LoadedDataPack>,
+) -> Option<LoadedDataPack> {
+    send_progress(tx, ctx, 0.02, "Checking GitHub channel.json...".into());
+    let channel = match fetch_channel(DEFAULT_CHANNEL_URL) {
+        Ok(channel) => channel,
+        Err(e) => {
+            send_msg(
+                tx,
+                ctx,
+                WorkerMsg::Log(format!(
+                    "Channel check failed ({e}); using the local base pack."
+                )),
+            );
+            if existing.is_some() {
+                return existing;
+            }
+            return match load_and_validate_pack(data_zip) {
+                Ok((p, summary)) => {
+                    log_pack_loaded(tx, ctx, data_zip, &p, summary);
                     Some(p)
                 }
-                Err(e) => {
-                    send_msg(
-                        &tx,
-                        &ctx,
-                        WorkerMsg::Log(format!("Failed to load overlay pack: {e}")),
-                    );
-                    return;
+                Err(msg) => {
+                    send_msg(tx, ctx, WorkerMsg::Log(msg));
+                    None
                 }
-            },
-        };
-
-        let state_dir = default_state_dir(&game);
-        let engine = PatchEngine::new(&game, &state_dir);
-        let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
-
-        match engine.apply_with_overlay_and_progress(&pack, overlay.as_ref(), &opts, |ev| {
-            send_msg(
-                &tx_prog,
-                &ctx_prog,
-                WorkerMsg::Progress {
-                    fraction: Some(ev.fraction),
-                    detail: ev.message,
-                },
-            );
-        }) {
-            Ok(rep) => {
-                if rep.ui_layout_objects_skipped > 0 || rep.ui_layout_assets_missing > 0 {
-                    send_msg(
-                        &tx,
-                        &ctx,
-                        WorkerMsg::Log(format!(
-                            "UI layouts: {} objects skipped, {} assets missing.",
-                            rep.ui_layout_objects_skipped, rep.ui_layout_assets_missing
-                        )),
-                    );
-                }
-                send_msg(
-                &tx,
-                &ctx,
-                WorkerMsg::Log(format!(
-                    "Patch applied ({} [{}])! Gameplay {}/{}, StaticUI {}, Startup {}, CSV {}, SDK {}, UI fields {}, Mod fields {}, Graphics {}, TAA {}, Files {}",
-                    rep.source,
-                    rep.language,
-                    rep.gameplay_replaced,
-                    rep.gameplay_total,
-                    rep.static_ui_replaced,
-                    rep.startup_replaced,
-                    rep.csv_replaced,
-                    rep.sdk_replaced,
-                    rep.ui_layout_fields_patched,
-                    rep.optional_mod_fields_patched,
-                    rep.graphics_replaced,
-                    rep.taa_disabled,
-                    rep.files_committed
-                )),
-            )
-            }
-            Err(e) => send_msg(&tx, &ctx, WorkerMsg::Log(format!("Apply failed: {e}"))),
+            };
         }
+    };
+
+    let current = existing
+        .filter(|p| p.zip_sha256 == channel.data.sha256 && data_zip.is_file())
+        .or_else(|| load_data_pack_file(data_zip, Some(&channel.data)).ok());
+    let pack = match current {
+        Some(pack) => {
+            send_msg(
+                tx,
+                ctx,
+                WorkerMsg::Log(format!("Base pack {} is current.", channel.data.version)),
+            );
+            pack
+        }
+        None => {
+            let msg = format!(
+                "Downloading data {} ({} bytes)...",
+                channel.data.version, channel.data.size
+            );
+            send_progress(tx, ctx, 0.05, msg.clone());
+            send_msg(tx, ctx, WorkerMsg::Log(msg));
+            match download_data_pack(&channel, data_zip) {
+                Ok(pack) => pack,
+                Err(e) => {
+                    send_msg(tx, ctx, WorkerMsg::Log(format!("Download failed: {e}")));
+                    return None;
+                }
+            }
+        }
+    };
+    match DataPackSummary::from_parts(&pack.catalog, &pack.mapping, pack.news.as_ref()) {
+        Ok(summary) => {
+            log_pack_loaded(tx, ctx, data_zip, &pack, summary);
+            Some(pack)
+        }
+        Err(e) => {
+            send_msg(tx, ctx, WorkerMsg::Log(format!("Validation error: {e}")));
+            None
+        }
+    }
+}
+
+enum OverlayPlan {
+    None,
+    Use(PathBuf),
+    Managed {
+        source: TranslationSourceId,
+        language: String,
+        cached_path: Option<PathBuf>,
+    },
+}
+
+fn cached_pinned_overlay_is_current(source: TranslationSourceId, path: &Path) -> bool {
+    let Some(pin) = source.descriptor().pinned_commit else {
+        return false;
+    };
+    matches!(
+        load_overlay_file(path),
+        Ok(TranslationOverlay::External(pack)) if pack.provenance.upstream_ref == pin
+    )
+}
+
+/// One-click workflow: sync the base pack and the selected overlay when needed, then apply,
+/// all inside one install task.
+pub fn start_sync_and_apply(state: &mut AppState, ctx: &egui::Context) {
+    if !state.valid_game_dir
+        || !matches!(
+            state.install_status,
+            InstallStatus::Stock | InstallStatus::Patched
+        )
+    {
+        state.log("Sync & Patch needs a stock or patched install; open Diagnostics first.");
+        return;
+    }
+    let plan = match &state.overlay_selection {
+        OverlaySelection::BaseOnly => OverlayPlan::None,
+        OverlaySelection::Custom(p) if p.as_os_str().is_empty() => OverlayPlan::None,
+        OverlaySelection::Custom(p) => OverlayPlan::Use(p.clone()),
+        OverlaySelection::Managed {
+            source,
+            language,
+            synced_path,
+        } => OverlayPlan::Managed {
+            source: *source,
+            language: language.clone(),
+            cached_path: synced_path.clone(),
+        },
+    };
+    let game = PathBuf::from(state.game_dir.trim());
+    let data_zip = PathBuf::from(state.data_zip.trim());
+    let out_dir = data_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let existing_pack = state.loaded_pack.clone();
+    let opts = state.current_options();
+
+    if !state.begin_install_task("Sync & Patch", "Checking GitHub channel.json...") {
+        return;
+    }
+    let tx = state.sender();
+    let ctx = ctx.clone();
+
+    thread::spawn(move || {
+        let _done = DoneGuard::new(tx.clone(), ctx.clone());
+        let Some(pack) = ensure_base_pack(&tx, &ctx, &data_zip, existing_pack) else {
+            return;
+        };
+        let overlay_path = match plan {
+            OverlayPlan::None => None,
+            OverlayPlan::Use(p) => Some(p),
+            OverlayPlan::Managed {
+                source,
+                language,
+                cached_path,
+            } => {
+                if let Some(p) = cached_path
+                    .as_deref()
+                    .filter(|p| p.is_file() && cached_pinned_overlay_is_current(source, p))
+                {
+                    send_msg(
+                        &tx,
+                        &ctx,
+                        WorkerMsg::Log(format!("Overlay {source} [{language}] is current.")),
+                    );
+                    Some(p.to_path_buf())
+                } else {
+                    send_progress(&tx, &ctx, 0.2, format!("Syncing {source} [{language}]..."));
+                    match sync_source_with_progress(
+                        source,
+                        &language,
+                        &out_dir,
+                        None,
+                        None,
+                        UpstreamRevision::Pinned,
+                        |frac, detail| {
+                            send_progress(&tx, &ctx, 0.2 + frac * 0.15, detail.to_string())
+                        },
+                    ) {
+                        Ok(outcome) => {
+                            let path = outcome.report.output_path.clone();
+                            let summary = outcome
+                                .overlay
+                                .as_ref()
+                                .map(|ov| ov.describe())
+                                .unwrap_or_else(|| format!("{source} [{language}]"));
+                            send_msg(
+                                &tx,
+                                &ctx,
+                                WorkerMsg::Log(format!("Synced {summary} -> {}", path.display())),
+                            );
+                            send_msg(
+                                &tx,
+                                &ctx,
+                                WorkerMsg::OverlaySynced {
+                                    source,
+                                    language,
+                                    path: path.clone(),
+                                    summary,
+                                },
+                            );
+                            Some(path)
+                        }
+                        Err(e) => {
+                            send_msg(
+                                &tx,
+                                &ctx,
+                                WorkerMsg::Log(format!(
+                                    "Source sync failed ({source} [{language}]): {e}"
+                                )),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        run_apply(&tx, &ctx, &game, &pack, overlay_path, &opts, |f| {
+            0.35 + f * 0.65
+        });
     });
 }
 
@@ -719,4 +978,175 @@ pub fn start_verify_news(state: &mut AppState, ctx: &egui::Context) {
             )),
         );
     });
+}
+
+pub fn check_updates_if_needed(state: &mut AppState, ctx: &egui::Context) {
+    if state.update_check_pending() {
+        start_check_updates(state, ctx);
+    }
+}
+
+pub fn start_check_updates(state: &mut AppState, ctx: &egui::Context) {
+    if !state.begin_update_check() {
+        return;
+    }
+    let (tx, ctx) = (state.sender(), ctx.clone());
+    thread::spawn(move || {
+        let _done = DoneGuard::update_check(tx.clone(), ctx.clone());
+        let result = check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
+        send_msg(&tx, &ctx, WorkerMsg::UpdateCheck(result));
+    });
+}
+
+/// Download, verify, and install the available release beside this executable, then ask the
+/// shell to restart into it.
+pub fn start_self_update(state: &mut AppState, ctx: &egui::Context) {
+    let UpdateState::Available(release) = &state.update_status else {
+        return;
+    };
+    let release = release.clone();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            state.log(format!("Cannot locate the patcher executable: {e}"));
+            return;
+        }
+    };
+    let Some(install_dir) = exe.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned());
+    let restart_watcher = state.auto_attach_enabled;
+    if !state.begin_task(
+        "Updating Patcher",
+        format!("Downloading v{}...", release.version),
+    ) {
+        return;
+    }
+    let (tx, ctx) = (state.sender(), ctx.clone());
+    thread::spawn(move || {
+        let _done = DoneGuard::new(tx.clone(), ctx.clone());
+        let installed = download_and_verify_release(&release, |f, detail| {
+            send_progress(&tx, &ctx, f * 0.9, detail.to_string());
+        })
+        .and_then(|zip| {
+            send_progress(&tx, &ctx, 0.92, "Installing update...".into());
+            apply_release_zip_to_dir(&zip, &install_dir, exe_name.as_deref())
+        });
+        let outcome = match installed {
+            Ok(o) => o,
+            Err(e) => {
+                send_msg(
+                    &tx,
+                    &ctx,
+                    WorkerMsg::Log(format!("Patcher update failed: {e}")),
+                );
+                return;
+            }
+        };
+        send_msg(
+            &tx,
+            &ctx,
+            WorkerMsg::Log(format!(
+                "Installed patcher v{} into {} ({}).",
+                release.version,
+                install_dir.display(),
+                outcome.updated_files.join(", ")
+            )),
+        );
+        if restart_watcher {
+            if let Err(e) = companion::restart_background_watcher(&install_dir.join(GUI_EXE_NAME)) {
+                send_msg(
+                    &tx,
+                    &ctx,
+                    WorkerMsg::Log(format!("Could not restart the launcher watcher: {e}")),
+                );
+            }
+        }
+        match outcome.restart_exe {
+            Some(exe_path) => send_msg(
+                &tx,
+                &ctx,
+                WorkerMsg::UpdateReadyToRestart {
+                    exe_path,
+                    version: release.version.clone(),
+                },
+            ),
+            None => send_msg(
+                &tx,
+                &ctx,
+                WorkerMsg::Log("Restart the patcher to use the new version.".into()),
+            ),
+        }
+    });
+}
+
+/// Start the official launcher unless it is already running. Returns `true` when the launcher
+/// is already running or was launched cleanly.
+pub fn launch_launcher_if_needed(state: &mut AppState) -> bool {
+    if companion::find_launcher_window() != companion::LauncherObservation::NotFound {
+        return true;
+    }
+    let configured = PathBuf::from(state.launcher_exe.trim());
+    let exe = if configured.is_file() {
+        configured
+    } else {
+        let game = PathBuf::from(state.game_dir.trim());
+        match detect_launcher_exe((!state.game_dir.trim().is_empty()).then_some(game.as_path())) {
+            Some(found) => {
+                state.launcher_exe = found.to_string_lossy().into_owned();
+                found
+            }
+            None => {
+                state.log("Yostar launcher not found; set its path in the Launcher tab.");
+                return false;
+            }
+        }
+    };
+    match companion::launch_yostar_launcher(&exe) {
+        Ok(()) => {
+            state.log(format!("Started {}", exe.display()));
+            true
+        }
+        Err(e) => {
+            state.log(format!("Could not start the launcher: {e}"));
+            false
+        }
+    }
+}
+
+/// Launch the official launcher (if needed) from the standalone window, then hand off to a
+/// launcher-docked companion process only once the launcher is running.
+pub fn dock_to_launcher(state: &mut AppState, ctx: &egui::Context) {
+    if state.actions_blocked() {
+        return;
+    }
+    if !launch_launcher_if_needed(state) {
+        return;
+    }
+    state.force_save_prefs();
+    match companion::spawn_self(&["--attach", "--no-launch"]) {
+        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        Err(e) => state.log(format!("Could not start the launcher companion: {e}")),
+    }
+}
+
+pub fn set_auto_attach(state: &mut AppState, enabled: bool) {
+    if enabled {
+        state.force_save_prefs();
+    }
+    let result = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|exe| companion::set_startup_watcher_enabled(enabled, &exe));
+    match result {
+        Ok(()) => {
+            state.auto_attach_enabled = enabled;
+            state.log(if enabled {
+                "The patcher will attach to the Yostar launcher whenever it starts."
+            } else {
+                "Launcher auto-attach disabled."
+            });
+        }
+        Err(e) => state.log(format!("Could not change launcher auto-attach: {e}")),
+    }
 }
