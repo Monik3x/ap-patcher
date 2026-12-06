@@ -23,8 +23,10 @@ What has been tested, how, and what hasn't been tested yet. Real-client runs use
 | Languages: Lani27 `en`, `es`, `fr`, `id`, `pt-BR` | Apply, language switches, and byte-exact restore on an isolated client | Verified |
 | Pinned community sources (`kibotl` `efb0f10f5b` `en`/`ru`, `ph1-st` `c789971a37` `en`, `kowa-lski` `749db5d4d6` `en`, `ruza-lang` `a718741869` `en`/`id`) | Offline parser tests, plus live sync and isolated-client (`3330236`) apply with `crops-kibo-skills-20261205`, zero `manifest.json` size diffs, and byte-exact restore for all six combinations on 2026-12-06 | Verified |
 | Official launcher size check | `inspect manifest-diff` and `verify_client.py --full` | Verified |
-| Desktop GUI state machine | Headless tests: picker cancel, pack cache invalidation, sticky close, worker panic, source selection, drift refresh, update notice, diagnostics state | Verified (headless) |
+| Desktop GUI state machine | Headless tests: picker cancel, pack cache invalidation, sticky close, worker panic, source selection, drift refresh, update notice, diagnostics state, persisted prefs, update checks, self-update restart handoff, auto-patch gating | Verified (headless) |
 | Desktop GUI against a real client | Lani27 English applied to a real install through the GUI. Diagnostics checked on a restored isolated client | Verified for Lani27 English |
+| Launcher companion (`--attach`, `--watch`) | Pure geometry tests across 100%/125% DPI, top-edge flip, multi-monitor clamping, and hide/topmost/close transitions; live docking, drag/focus transitions against `AZUPRO_JP_Gamelauncher.exe` and `AzurPromiliaJP.exe`, and `--watch` auto-attach after Windows restart verified | Verified |
+| GitHub self-updater (`ap-patch self-update`, GUI updater) | Unit tests for semver, API JSON and redirect fallback, `.sha256` verification, path-traversal/symlink/MZ checks, install lock, and rollback; live `self-update --check` and real `v0.8.3` archive digest check | Verified (unit + live check) |
 | `hide_hud_uid` on a real client, package `3330236` | Reapplied to a live install, logged in, and checked the HUD: UID hidden, ping and signal bars still shown (2026-12-04) | Verified |
 
 ## Not yet verified on a real client
@@ -33,4 +35,5 @@ What has been tested, how, and what hasn't been tested yet. Real-client runs use
 - `--news`: writing the live `HTTPCache`.
 - `--full-text`: needs the external HybridCLR helper, which this project doesn't ship.
 - Repair actions run from the GUI against a real damaged install.
+- End-to-end live self-update restart from an older published release to a newer one.
 - Thai and Korean packs, which need embedded SDF fonts. The pack format is rejected as unsupported.

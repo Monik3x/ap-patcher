@@ -30,7 +30,7 @@ Lani27 packs are checked against the SHA-256 digests published in its `channel.j
 
 ## Download
 
-Prebuilt Windows binaries (`ap-patch-gui.exe` and `ap-patch.exe`) are attached to each [GitHub release](https://github.com/Monik3x/ap-patcher/releases), with a `.sha256` file for the zip.
+Prebuilt Windows binaries (`ap-patch-gui.exe` and `ap-patch.exe`) are attached to each [GitHub release](https://github.com/Monik3x/ap-patcher/releases), with a `.sha256` file for the zip. Existing installs can fetch and apply new releases directly from the GUI (**Launcher** tab or top-bar update button) or with `ap-patch self-update`. Each update verifies the downloaded zip against the published `.sha256` before swapping files in place.
 
 ## Build
 
@@ -47,7 +47,7 @@ This produces:
 
 ## Desktop GUI
 
-Run `target\release\ap-patch-gui.exe`:
+Run `target\release\ap-patch-gui.exe`. Your game folder, launcher path, pack paths, source/language choice, mods, and update settings save automatically to `%LOCALAPPDATA%\ap-patcher\prefs.json`.
 
 1. Confirm or browse to your `AZUPRO_JP` game folder (auto-detected when possible).
 2. Click **Sync Base Pack** once to download and verify `english-data.zip`.
@@ -55,6 +55,15 @@ Run `target\release\ap-patch-gui.exe`:
 4. Pick any mods you want on the **Mods** tab, then click **Apply Patch**.
 5. If the game updates while patched, the patcher shows a notice the next time it starts. Open **Diagnostics** and click **Run Health Check**. If it reports dirty cache packs, use **Heal Dirty Packs** or **Purge Broken Cache Packs** (and launch the game to finish any re-downloads), or run launcher repair if shipped files still hold the old patch. Then choose **Retire Stale Receipt** and apply the patch again (re-sync the base pack first if `GameAssembly.dll` changed).
 6. Use **Restore Japanese** to roll back to stock files before a game update (Azur Promilia's incremental updater reuses local bundle slices when building new `.r` packs, so updating while patched can carry old patched bundles forward into new packs until repaired), or **Recover Interrupted Patch** if a patch was killed mid-write.
+
+### Launcher companion & self-update
+
+The **Launcher** tab lets you keep the patcher out of your way:
+
+- **Dock to Launcher (`--attach`).** Starts `AZUPRO_JP_Gamelauncher.exe` if needed and snaps a slim bar to the launcher's edge without modifying launcher or game files. It gives you one-click **Sync & Patch**, expands to the full window when needed, hides automatically when the launcher minimizes or you switch into the game, and closes when the launcher exits.
+- **Auto-attach on launcher start (`--watch`).** Registers a lightweight background watcher at Windows sign-in (`HKCU\...\Run`, no GPU context while idle) that attaches the companion bar whenever you open the official Yostar launcher.
+- **Auto-sync & patch when stock.** Optional hands-off mode for attached sessions. When the install is clean stock JP and the launcher is open, it syncs your configured pack and applies the patch automatically. Installs that show a game update, interrupted journal, or repair issue always wait for you.
+- **GitHub updates.** Checks `Monik3x/ap-patcher` releases on startup (falling back to the release redirect URL if the GitHub API is rate-limited), verifies the `.sha256`, swaps `ap-patch-gui.exe` and `ap-patch.exe` atomically, and restarts into the new version.
 
 ## CLI examples
 
@@ -89,6 +98,13 @@ Run `target\release\ap-patch-gui.exe`:
 
 # Restore original Japanese files byte-for-byte
 .\target\release\ap-patch.exe restore --game-dir "D:\Games\AZUPRO_JP"
+
+# Check for or install the latest GitHub release
+.\target\release\ap-patch.exe self-update --check
+.\target\release\ap-patch.exe self-update
+
+# Launch the GUI docked to the Yostar launcher
+.\target\release\ap-patch-gui.exe --attach
 ```
 
 All CLI subcommands accept `--json` for machine-readable output.
