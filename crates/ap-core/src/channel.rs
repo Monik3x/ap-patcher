@@ -102,7 +102,7 @@ pub fn build_http_agent() -> Result<ureq::Agent> {
         .tls_connector(std::sync::Arc::new(tls))
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
-        .user_agent("ap-patcher/0.7")
+        .user_agent(concat!("ap-patcher/", env!("CARGO_PKG_VERSION")))
         .build())
 }
 

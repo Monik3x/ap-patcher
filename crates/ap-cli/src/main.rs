@@ -13,6 +13,10 @@ use ap_core::sources::{
     default_source_pack_filename, load_overlay_file, sync_source, TranslationSourceId,
     UpstreamRevision, KNOWN_TRANSLATION_SOURCES,
 };
+use ap_core::updater::{
+    apply_release_zip_to_dir, check_latest_release, cleanup_stale_update_files,
+    download_and_verify_release, UpdateCheckResult,
+};
 use clap::{Parser, Subcommand};
 use inspect::{run_inspect, InspectCommand};
 use std::path::{Path, PathBuf};
@@ -149,6 +153,12 @@ enum Command {
     },
     /// Run a complete synthetic end-to-end round-trip verification (no official client required)
     SelfTest,
+    /// Check GitHub Releases for a newer patcher and install it beside this executable
+    SelfUpdate {
+        /// Only report whether an update is available
+        #[arg(long)]
+        check: bool,
+    },
     /// Inspect bundles, LRGB1001 table headers, and launcher manifest.json sizes
     Inspect {
         #[command(subcommand)]
@@ -697,6 +707,7 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 );
             }
         }
+        Command::SelfUpdate { check } => run_self_update(check, cli.json)?,
         Command::Inspect { cmd } => {
             run_inspect(cmd, cli.json)?;
         }
@@ -704,7 +715,67 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
     Ok(())
 }
 
+fn current_exe_location() -> ap_core::error::Result<(PathBuf, Option<String>)> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+        ap_core::error::PatchError::MissingContent("executable has no parent directory".into())
+    })?;
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned());
+    Ok((dir, name))
+}
+
+fn run_self_update(check_only: bool, json: bool) -> ap_core::error::Result<()> {
+    let result = check_latest_release(env!("CARGO_PKG_VERSION"))?;
+    let release = match &result {
+        UpdateCheckResult::UpToDate { current, latest } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("ap-patch v{current} is up to date (latest release v{latest}).");
+            }
+            return Ok(());
+        }
+        UpdateCheckResult::UpdateAvailable { current, release } => {
+            if check_only {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "Update available: v{current} -> v{} ({})",
+                        release.version, release.html_url
+                    );
+                }
+                return Ok(());
+            }
+            release.clone()
+        }
+    };
+
+    let (install_dir, exe_name) = current_exe_location()?;
+    let zip = download_and_verify_release(&release, |_, detail| {
+        if !json {
+            eprintln!("{detail}");
+        }
+    })?;
+    let mut outcome = apply_release_zip_to_dir(&zip, &install_dir, exe_name.as_deref())?;
+    outcome.version = release.version.clone();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!(
+            "Updated to v{} in {} ({} files). Restart ap-patch to use the new version.",
+            outcome.version,
+            install_dir.display(),
+            outcome.updated_files.len()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    if let Ok((dir, _)) = current_exe_location() {
+        cleanup_stale_update_files(&dir);
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

@@ -442,6 +442,106 @@ pub fn detect_game_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|p| is_valid_game_dir(p))
 }
 
+pub const LAUNCHER_DIR_NAME: &str = "AZUPRO_JP_Gamelauncher";
+pub const LAUNCHER_EXE_NAME: &str = "AZUPRO_JP_Gamelauncher.exe";
+pub const GAME_EXE_NAME: &str = "AzurPromiliaJP.exe";
+
+/// Best-effort read-only discovery of the official Yostar JP launcher executable. The verified
+/// layout installs it beside the game: `<root>/AZUPRO_JP` and
+/// `<root>/AZUPRO_JP_Gamelauncher/AZUPRO_JP_Gamelauncher.exe`.
+pub fn detect_launcher_exe(game_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(parent) = game_dir.and_then(Path::parent) {
+        candidates.push(parent.join(LAUNCHER_DIR_NAME).join(LAUNCHER_EXE_NAME));
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        use winreg::RegKey;
+        let roots = [
+            RegKey::predef(HKEY_CURRENT_USER),
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+        ];
+        let subkeys = [
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ];
+        for root in &roots {
+            for sub in &subkeys {
+                let Ok(uninstall) = root.open_subkey(sub) else {
+                    continue;
+                };
+                for name in uninstall.enum_keys().flatten() {
+                    let lower = name.to_ascii_lowercase();
+                    if !(lower.contains("azupro_jp_gamelauncher") || lower.contains("yostar")) {
+                        continue;
+                    }
+                    let Ok(entry) = uninstall.open_subkey(&name) else {
+                        continue;
+                    };
+                    if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
+                        let trimmed = loc.trim().trim_matches('"');
+                        if !trimmed.is_empty() {
+                            let p = PathBuf::from(trimmed);
+                            candidates.push(p.join(LAUNCHER_EXE_NAME));
+                            candidates.push(p.join(LAUNCHER_DIR_NAME).join(LAUNCHER_EXE_NAME));
+                        }
+                    }
+                    if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
+                        if let Some(p) = launcher_path_from_display_icon(&icon) {
+                            candidates.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        for drive in 'C'..='Z' {
+            let root = PathBuf::from(format!("{drive}:\\"));
+            if !root.exists() {
+                continue;
+            }
+            for rel in [
+                r"YostarGames",
+                r"Games\YostarGames",
+                r"Program Files\YostarGames",
+                r"Program Files (x86)\YostarGames",
+            ] {
+                candidates.push(
+                    root.join(rel)
+                        .join(LAUNCHER_DIR_NAME)
+                        .join(LAUNCHER_EXE_NAME),
+                );
+            }
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Parse an Uninstall `DisplayIcon` value (`"C:\...\AZUPRO_JP_Gamelauncher.exe",0`) into the
+/// launcher path when it names the launcher executable.
+pub fn launcher_path_from_display_icon(icon: &str) -> Option<PathBuf> {
+    let trimmed = icon.trim();
+    let unquoted = match trimmed.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => trimmed.rsplit_once(',').map_or(trimmed, |(path, idx)| {
+            if idx.trim().parse::<i32>().is_ok() {
+                path
+            } else {
+                trimmed
+            }
+        }),
+    };
+    let path = unquoted.trim();
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    file_name
+        .eq_ignore_ascii_case(LAUNCHER_EXE_NAME)
+        .then(|| PathBuf::from(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +638,34 @@ Initialize engine version: 2022.3.62f3 (d753e4a22e15)\n\
         fs::write(tmp.path().join("GameAssembly.dll"), b"MZ").unwrap();
         fs::create_dir_all(tmp.path().join("AzurPromiliaJP_Data")).unwrap();
         assert!(is_valid_game_dir(tmp.path()));
+    }
+
+    #[test]
+    fn detect_launcher_exe_finds_sibling_of_game_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("AZUPRO_JP");
+        fs::create_dir_all(&game).unwrap();
+        let launcher_dir = tmp.path().join(LAUNCHER_DIR_NAME);
+        fs::create_dir_all(&launcher_dir).unwrap();
+        let exe = launcher_dir.join(LAUNCHER_EXE_NAME);
+        fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(detect_launcher_exe(Some(&game)), Some(exe));
+    }
+
+    #[test]
+    fn display_icon_parsing_accepts_only_the_launcher_exe() {
+        assert_eq!(
+            launcher_path_from_display_icon(
+                r#""D:\YostarGames\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe",0"#
+            ),
+            Some(PathBuf::from(
+                r"D:\YostarGames\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe"
+            ))
+        );
+        assert_eq!(
+            launcher_path_from_display_icon(r"D:\L\azupro_jp_gamelauncher.exe,0"),
+            Some(PathBuf::from(r"D:\L\azupro_jp_gamelauncher.exe"))
+        );
+        assert_eq!(launcher_path_from_display_icon(r"D:\L\uninstall.exe"), None);
     }
 }

@@ -40,7 +40,8 @@ use std::path::{Path, PathBuf};
 use tables::{patch_gameplay_and_vstrings, patch_resources_assets};
 
 /// User-selectable mods and optional features.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PatchOptions {
     pub enable_ui_layouts: bool,
     pub enable_graphics: bool,
