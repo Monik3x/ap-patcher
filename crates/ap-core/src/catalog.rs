@@ -58,6 +58,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "unity-ui-layout-sizing-v1",
     "unity-ui-layout-fixed-height-v1",
     "unity-ui-text-flow-v1",
+    "unity-duel-card-tag-bounds-v1",
     "unity-duel-tag-stacking-v1",
     "unity-graphics-bc3-v1",
     "unity-reviewed-artwork-v2",
@@ -825,5 +826,28 @@ impl DataPackSummary {
             profiles_count: mapping.profiles.len(),
             pack_capabilities_declared: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_capabilities_accepts_duel_card_tag_bounds_and_rejects_unknown() {
+        check_capabilities(
+            &[
+                "unity-duel-card-tag-bounds-v1".into(),
+                "unity-duel-tag-stacking-v1".into(),
+            ],
+            ENGINE_VERSION,
+        )
+        .expect("supported capabilities should pass");
+
+        let err = check_capabilities(&["future-unknown-cap-v1".into()], ENGINE_VERSION)
+            .expect_err("unknown capability must fail");
+        assert!(err.to_string().contains("future-unknown-cap-v1"));
+
+        assert!(check_capabilities(&[], ENGINE_VERSION + 1).is_err());
     }
 }
