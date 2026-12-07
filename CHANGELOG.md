@@ -2,6 +2,17 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [0.9.1] - 2026-12-07
+
+### Added
+
+- **One-click recommended post-update repair workflow.** When a game update lands while patched, the **Game updated** notice and **Diagnostics** tab now offer **Run Recommended Workflow** (heals dirty cache packs from backups, purges unhealable cache overrides, restores remaining patched files, retires the stale receipt, re-runs health verification, and reports the exact next step) alongside **I know what I'm doing** for manual step-by-step control.
+
+### Fixed
+
+- **Stale-receipt retirement for shipped files.** `--retire-stale-receipt` and **Retire Stale Receipt** now restore receipt-owned original backups for `StreamingAssets/` files still holding our exact `patched_sha256` (with containment, pre-replace SHA-256 verification, and readback checks) instead of requiring a launcher repair when valid local backups exist. Cache healing, purging, and created-file deletions remain strictly outside `StreamingAssets/`.
+- **Stale GUI drift on long-lived windows.** Fresh health checks now override and clear a cached `Aligned` summary when the game updated while the GUI remained open.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
