@@ -2,8 +2,8 @@ use crate::engine::{evaluate_build_drift, BuildDrift};
 use crate::error::{PatchError, Result};
 use crate::hash::{crc32, file_size_and_crc32, file_size_and_sha256, sha256_hex};
 use crate::health::{
-    is_streaming_assets_rel, load_stock_manifest_for_repair, plan_pack_slice_heal,
-    verify_contained_cache_path, verify_contained_non_streaming_path, DonorIndex,
+    load_stock_manifest_for_repair, plan_pack_slice_heal, verify_contained_cache_path,
+    verify_contained_non_streaming_path, verify_contained_receipt_restore_path, DonorIndex,
     StockManifestLookup,
 };
 use crate::settings::{restore_taa, PrefsStore};
@@ -806,7 +806,6 @@ fn plan_stale_receipt_cleanup<'a>(
             continue;
         }
 
-        let is_shipped_streaming = is_streaming_assets_rel(&rec.relative_path);
         let target_path = game_root.join(&rec.relative_path);
         if rec.originally_absent {
             if !target_path.is_file() {
@@ -854,19 +853,14 @@ fn plan_stale_receipt_cleanup<'a>(
             continue;
         }
 
-        // `repair-cache` never mutates `StreamingAssets/` or junction-redirected paths: report
-        // still-patched shipped/escaped paths as unresolved and retain the receipt.
-        let safe_target = match verify_contained_non_streaming_path(game_root, &rec.relative_path) {
+        // Restore verified receipt-owned original backups (including shipped `StreamingAssets/`
+        // files that still hold our exact `patched_sha256`), while rejecting traversal and
+        // symlink/junction escapes.
+        let safe_target = match verify_contained_receipt_restore_path(game_root, &rec.relative_path)
+        {
             Ok(p) => p,
             Err(e) => {
-                if is_shipped_streaming {
-                    rep.unresolved.push(format!(
-                        "{} (shipped archive under StreamingAssets/ still holds old patch; run launcher repair)",
-                        rec.relative_path
-                    ));
-                } else {
-                    rep.unresolved.push(format!("{} ({e})", rec.relative_path));
-                }
+                rep.unresolved.push(format!("{} ({e})", rec.relative_path));
                 continue;
             }
         };
@@ -971,7 +965,7 @@ fn execute_stale_receipt_cleanup<S: PrefsStore>(
                 }
                 write_atomic_with_pre_replace_check(&target_path, &bytes, || {
                     let safe_path =
-                        verify_contained_non_streaming_path(game_root, &rec.relative_path)?;
+                        verify_contained_receipt_restore_path(game_root, &rec.relative_path)?;
                     let (_, live_sha) = file_size_and_sha256(&safe_path)?;
                     if live_sha != rec.patched_sha256 {
                         return Err(PatchError::Recovery(format!(
@@ -1687,8 +1681,8 @@ mod tests {
         );
 
         // S2: replace corrupt v20 with valid v30 manifest (confirmed GameUpdated 20 -> 30).
-        // StreamingAssets/006iwep27zienxygbz9ziw.r still holds our old patch: repair-cache MUST NOT
-        // overwrite StreamingAssets/ and MUST keep the receipt with an unresolved entry!
+        // `verify_contained_non_streaming_path` still rejects `StreamingAssets/` (deletions never
+        // touch shipped files), and missing/corrupt backups keep the receipt unresolved.
         fs::remove_file(m_dir.join("0release_default_package_20.bytes")).unwrap();
         fs::remove_file(m_dir.join("0release_default_package_20.hash")).unwrap();
         fs::remove_file(&cache_pack).unwrap();
@@ -1702,7 +1696,18 @@ mod tests {
         )
         .unwrap();
 
-        let rep_s2 = repair_cache_with_prefs::<MemoryPrefsStore>(
+        assert!(verify_contained_non_streaming_path(
+            &game,
+            "azurpromiliajp_data/streamingassets/.res/default_package/006iwep27zienxygbz9ziw.r"
+        )
+        .is_err());
+
+        // S2a: corrupt backup snapshot must refuse retiring and leave StreamingAssets untouched.
+        let sa_bak = state
+            .join("originals")
+            .join(format!("{}.bak", sha256_hex(sa_orig)));
+        fs::write(&sa_bak, b"CORRUPT_BACKUP").unwrap();
+        let rep_bad_bak = repair_cache_with_prefs::<MemoryPrefsStore>(
             &game,
             &state,
             CacheRepairOptions {
@@ -1713,19 +1718,11 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!rep_s2.receipt_cleanup.retired);
-        assert_eq!(rep_s2.receipt_cleanup.unresolved.len(), 1);
-        assert_eq!(
-            fs::read(&sa_pack).unwrap(),
-            sa_patched,
-            "repair-cache must never rewrite files under StreamingAssets/"
-        );
+        assert!(!rep_bad_bak.receipt_cleanup.retired);
+        assert_eq!(rep_bad_bak.receipt_cleanup.unresolved.len(), 1);
+        assert_eq!(fs::read(&sa_pack).unwrap(), sa_patched);
         assert!(tx.load_receipt().unwrap().is_some());
-        assert!(verify_contained_non_streaming_path(
-            &game,
-            "azurpromiliajp_data/streamingassets/.res/default_package/006iwep27zienxygbz9ziw.r"
-        )
-        .is_err());
+        fs::write(&sa_bak, sa_orig).unwrap();
 
         // S4: Windows junction BundleFiles -> StreamingAssets/.res/default_package MUST be rejected!
         #[cfg(windows)]
@@ -1755,6 +1752,31 @@ mod tests {
                 sa_pack.is_file(),
                 "junctioned BundleFiles must never allow purging StreamingAssets/"
             );
+            fs::remove_dir(&cache_dir).unwrap();
+            fs::create_dir_all(&cache_dir).unwrap();
         }
+
+        // S2b: with a verified backup, stale-receipt retirement restores a StreamingAssets/ file
+        // that still holds our exact patched_sha256 and cleanly retires the receipt.
+        let rep_s2 = repair_cache_with_prefs::<MemoryPrefsStore>(
+            &game,
+            &state,
+            CacheRepairOptions {
+                purge_unhealable: false,
+                retire_stale_receipt: true,
+                dry_run: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(rep_s2.receipt_cleanup.retired);
+        assert_eq!(rep_s2.receipt_cleanup.files_restored, 1);
+        assert!(rep_s2.receipt_cleanup.unresolved.is_empty());
+        assert_eq!(
+            fs::read(&sa_pack).unwrap(),
+            sa_orig,
+            "verified receipt-owned StreamingAssets/ backup must restore cleanly on retire"
+        );
+        assert!(tx.load_receipt().unwrap().is_none());
     }
 }

@@ -1605,7 +1605,7 @@ pub(crate) fn is_streaming_assets_rel(relative_path: &str) -> bool {
     )
 }
 
-/// Anchor containment at `canonicalize(game_root)` for stale-receipt cleanup targets: rejects
+/// Anchor containment at `canonicalize(game_root)` for stale-receipt deletions: rejects
 /// symlinks/Windows junctions on every component and ensures the resolved path stays inside
 /// `game_root` and outside the filesystem-resolved `StreamingAssets` directory (case-insensitively
 /// on Windows).
@@ -1613,32 +1613,59 @@ pub(crate) fn verify_contained_non_streaming_path(
     game_root: &Path,
     relative_path: &str,
 ) -> Result<PathBuf> {
+    verify_contained_receipt_path(game_root, relative_path, false)
+}
+
+/// Anchor containment at `canonicalize(game_root)` for restoring a receipt-owned original backup
+/// (including shipped files under `StreamingAssets/` whose live SHA-256 still matches the receipt's
+/// `patched_sha256`). Rejects traversal, trailing dot/space segments, and symlinks/Windows
+/// junctions on every component.
+pub(crate) fn verify_contained_receipt_restore_path(
+    game_root: &Path,
+    relative_path: &str,
+) -> Result<PathBuf> {
+    verify_contained_receipt_path(game_root, relative_path, true)
+}
+
+fn verify_contained_receipt_path(
+    game_root: &Path,
+    relative_path: &str,
+    allow_streaming_assets: bool,
+) -> Result<PathBuf> {
     let parts: Vec<&str> = relative_path.split('/').collect();
     if parts.is_empty()
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\') || p.contains(':'))
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || *p == "."
+                || *p == ".."
+                || p.contains('\\')
+                || p.contains(':')
+                || p.ends_with('.')
+                || p.ends_with(' ')
+        })
     {
         return Err(PatchError::Recovery(format!(
             "refusing to mutate invalid receipt path '{relative_path}'"
         )));
     }
-    if is_streaming_assets_rel(relative_path) {
+    if !allow_streaming_assets && is_streaming_assets_rel(relative_path) {
         return Err(PatchError::Recovery(format!(
             "refusing to mutate shipped path '{relative_path}' during repair-cache"
         )));
     }
 
     let root_canon = fs::canonicalize(game_root)?;
-    let streaming_canon = fs::canonicalize(
-        game_root
-            .join("AzurPromiliaJP_Data")
-            .join("StreamingAssets"),
-    )
-    .unwrap_or_else(|_| {
-        root_canon
-            .join("AzurPromiliaJP_Data")
-            .join("StreamingAssets")
+    let streaming_canon = (!allow_streaming_assets).then(|| {
+        fs::canonicalize(
+            game_root
+                .join("AzurPromiliaJP_Data")
+                .join("StreamingAssets"),
+        )
+        .unwrap_or_else(|_| {
+            root_canon
+                .join("AzurPromiliaJP_Data")
+                .join("StreamingAssets")
+        })
     });
     let mut cur = game_root.to_path_buf();
     for dir_part in &parts[..parts.len() - 1] {
@@ -1653,7 +1680,9 @@ pub(crate) fn verify_contained_non_streaming_path(
     }
     let parent_canon = fs::canonicalize(&cur)?;
     if !path_starts_with_fs_case(&parent_canon, &root_canon)
-        || path_starts_with_fs_case(&parent_canon, &streaming_canon)
+        || streaming_canon
+            .as_deref()
+            .is_some_and(|sc| path_starts_with_fs_case(&parent_canon, sc))
     {
         return Err(PatchError::Recovery(format!(
             "receipt path '{relative_path}' resolves outside allowed game subtree"
@@ -1670,7 +1699,9 @@ pub(crate) fn verify_contained_non_streaming_path(
     }
     let leaf_canon = fs::canonicalize(&cur)?;
     if !path_starts_with_fs_case(&leaf_canon, &root_canon)
-        || path_starts_with_fs_case(&leaf_canon, &streaming_canon)
+        || streaming_canon
+            .as_deref()
+            .is_some_and(|sc| path_starts_with_fs_case(&leaf_canon, sc))
     {
         return Err(PatchError::Recovery(format!(
             "receipt path '{relative_path}' escapes allowed game subtree"
