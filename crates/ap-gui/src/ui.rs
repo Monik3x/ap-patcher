@@ -286,7 +286,7 @@ fn render_translation_action_bar(
                         ));
                         ui.label(
                             RichText::new(
-                                "Open Diagnostics to check health and clear the stale receipt before applying.",
+                                "Open Diagnostics to run the recommended workflow or inspect manually.",
                             )
                             .size(12.0)
                             .color(palette::TEXT_MUTED),

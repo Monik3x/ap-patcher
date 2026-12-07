@@ -346,6 +346,7 @@ pub(super) fn render(state: &mut AppState, ctx: &egui::Context, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = match primary {
                 DiagnosticAction::Recover => "Recover Interrupted Patch",
+                DiagnosticAction::Recommended => "Run Recommended Workflow",
                 DiagnosticAction::Heal => "Heal Dirty Packs from Backups",
                 _ => "Run Health Check",
             };
@@ -510,17 +511,19 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
         }
     );
     let changes = build_change_lines(drift);
+    let can_run_recommended = state.can_diagnose(DiagnosticAction::Recommended);
     let frame = egui::Frame::new()
         .fill(palette::SURFACE)
         .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::same(22));
-    let mut open_diagnostics = false;
+    let mut run_recommended = false;
+    let mut open_manual = false;
     let mut dismiss = false;
     let response = egui::Modal::new(egui::Id::new("build_notice"))
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(470.0);
             theme::status_badge(ui, "Game updated", Tone::Warning);
             ui.add_space(8.0);
             ui.label(theme::semibold_text(
@@ -531,8 +534,9 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "The updater can carry patched files into the new build, so text, UI, or \
-                     downloads may break until the old patch is cleared and applied again.",
+                    "The updater can carry old patched files into the new build. The recommended \
+                     workflow heals dirty cache packs from backups, clears broken cache overrides, \
+                     restores remaining patched files, and retires the old receipt in one step.",
                 )
                 .color(palette::TEXT_SECONDARY),
             );
@@ -546,30 +550,37 @@ pub fn render_build_notice(state: &mut AppState, ctx: &egui::Context) {
                     );
                 }
             }
-            ui.add_space(10.0);
-            let next_step = if assembly_changed {
-                "Open Diagnostics and run Health Check. If it reports dirty cache packs, use Heal \
-                 Dirty Packs or Purge Broken Cache Packs (and launch the game to finish any \
-                 re-downloads), or run launcher repair if shipped files still hold the old patch. \
-                 Then choose Retire Stale Receipt and sync the base pack for the new build before \
-                 applying again."
-            } else {
-                "Open Diagnostics and run Health Check. If it reports dirty cache packs, use Heal \
-                 Dirty Packs or Purge Broken Cache Packs (and launch the game to finish any \
-                 re-downloads), or run launcher repair if shipped files still hold the old patch. \
-                 Then choose Retire Stale Receipt before applying again."
-            };
-            ui.label(egui::RichText::new(next_step).color(palette::TEXT_SECONDARY));
+            if assembly_changed {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "GameAssembly.dll also changed — sync the base pack for the new build before applying again.",
+                    )
+                    .color(palette::WARNING_FG),
+                );
+            }
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                open_diagnostics = theme::primary_button(ui, true, "Open Diagnostics").clicked();
+                ui.spacing_mut().item_spacing.x = 8.0;
+                run_recommended =
+                    theme::primary_button(ui, can_run_recommended, "Run Recommended Workflow")
+                        .clicked();
+                open_manual = theme::secondary_action_button(ui, true, "I know what I'm doing")
+                    .on_hover_text(
+                        "Open Diagnostics without making changes so you can run checks and repair steps manually.",
+                    )
+                    .clicked();
                 dismiss = theme::quiet_button(ui, true, "Later").clicked();
             });
         });
-    if open_diagnostics {
+    if run_recommended {
         state.tab = Tab::Diagnostics;
-    }
-    if open_diagnostics || dismiss || response.should_close() {
+        state.dismiss_build_notice();
+        worker::start_diagnostic(state, ctx, DiagnosticAction::Recommended);
+    } else if open_manual {
+        state.tab = Tab::Diagnostics;
+        state.dismiss_build_notice();
+    } else if dismiss || response.should_close() {
         state.dismiss_build_notice();
     }
 }

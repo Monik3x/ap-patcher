@@ -7,10 +7,10 @@ use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::{
     download_data_pack, fetch_channel, load_data_pack_file, LoadedDataPack, DEFAULT_CHANNEL_URL,
 };
-use ap_core::engine::{PatchEngine, PatchOptions};
-use ap_core::health::ArchiveIssueKind;
+use ap_core::engine::{BuildDrift, PatchEngine, PatchOptions};
+use ap_core::health::{ArchiveIssueKind, InstallHealthReport, OverallHealth};
 use ap_core::news::verify_live_news;
-use ap_core::repair::CacheRepairOptions;
+use ap_core::repair::{CacheRepairOptions, CacheRepairReport};
 use ap_core::selftest::run_synthetic_self_test;
 use ap_core::settings::detect_launcher_exe;
 use ap_core::sources::{
@@ -793,6 +793,46 @@ fn inspect_health(engine: &PatchEngine) -> Result<Box<HealthSnapshot>, String> {
     Ok(Box::new(HealthSnapshot { report, purge_plan }))
 }
 
+fn recommended_workflow_summary(
+    repair: &CacheRepairReport,
+    health: &InstallHealthReport,
+) -> &'static str {
+    if !repair.receipt_cleanup.retired {
+        return "Old receipt kept because some files still need attention. Review Diagnostics above.";
+    }
+    let assembly_changed = matches!(
+        repair.build_drift,
+        BuildDrift::GameUpdated {
+            assembly_changed: true,
+            ..
+        }
+    );
+    let downloads_pending = health.packages.iter().any(|p| {
+        !p.temp_part_files.is_empty()
+            || p.issues.iter().any(|i| {
+                matches!(
+                    i.kind,
+                    ArchiveIssueKind::Missing
+                        | ArchiveIssueKind::PendingTempDownloadIncomplete
+                        | ArchiveIssueKind::PendingTempDownloadVerified
+                )
+            })
+    });
+    if downloads_pending {
+        if assembly_changed {
+            "Recommended workflow complete. Launch the game to finish downloading the update, then sync the base pack before applying."
+        } else {
+            "Recommended workflow complete. Launch the game to finish downloading the update, then apply your patch."
+        }
+    } else if assembly_changed {
+        "Recommended workflow complete. Sync the base pack for the new game build, then apply your patch."
+    } else if health.overall == OverallHealth::HealthyStock {
+        "Recommended workflow complete. Installation is clean Stock JP and ready to patch."
+    } else {
+        "Recommended workflow finished. Review the remaining Diagnostics items above."
+    }
+}
+
 pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: DiagnosticAction) {
     if !state.can_diagnose(action) {
         return;
@@ -803,10 +843,17 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
     }
     let title = match action {
         DiagnosticAction::Check => "Checking installation",
+        DiagnosticAction::Recommended => "Running recommended workflow",
         DiagnosticAction::Heal => "Healing dirty packs",
         DiagnosticAction::Purge => "Purging broken cache packs",
         DiagnosticAction::Retire => "Retiring stale receipt",
         DiagnosticAction::Recover => unreachable!(),
+    };
+    let detail = match action {
+        DiagnosticAction::Recommended => {
+            "Healing dirty packs, clearing broken cache overrides, and retiring old receipt…"
+        }
+        _ => "Verifying files and backups…",
     };
     let reviewed = if action == DiagnosticAction::Purge {
         state
@@ -821,7 +868,7 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
     let started = if action == DiagnosticAction::Check {
         state.begin_health_check()
     } else {
-        state.begin_install_task(title, "Verifying files and backups…")
+        state.begin_install_task(title, detail)
     };
     if !started {
         return;
@@ -830,14 +877,21 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
     thread::spawn(move || {
         let _done = DoneGuard::new(tx.clone(), ctx.clone());
         let engine = PatchEngine::new(&game, default_state_dir(&game));
+        let mut repair_report = None;
         if action != DiagnosticAction::Check {
-            let result = if action == DiagnosticAction::Purge {
-                engine.purge_reviewed_cache(reviewed.as_deref().unwrap_or_default())
-            } else {
-                engine.repair_cache(CacheRepairOptions {
+            let result = match action {
+                DiagnosticAction::Purge => {
+                    engine.purge_reviewed_cache(reviewed.as_deref().unwrap_or_default())
+                }
+                DiagnosticAction::Recommended => engine.repair_cache(CacheRepairOptions {
+                    purge_unhealable: true,
+                    retire_stale_receipt: true,
+                    dry_run: false,
+                }),
+                _ => engine.repair_cache(CacheRepairOptions {
                     retire_stale_receipt: action == DiagnosticAction::Retire,
                     ..Default::default()
-                })
+                }),
             };
             match result {
                 Ok(r) => {
@@ -847,7 +901,7 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
                         r.purged.len(),
                         r.skipped.len()
                     )];
-                    for f in r.skipped {
+                    for f in &r.skipped {
                         lines.push(format!("{}: {}", f.relative_path, f.reason));
                     }
                     if r.receipt_cleanup.attempted {
@@ -855,9 +909,10 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
                             "Receipt retired: {}. Restored {} files.",
                             r.receipt_cleanup.retired, r.receipt_cleanup.files_restored
                         ));
-                        lines.extend(r.receipt_cleanup.unresolved);
+                        lines.extend(r.receipt_cleanup.unresolved.iter().cloned());
                     }
                     send_msg(&tx, &ctx, WorkerMsg::Log(lines.join("\n")));
+                    repair_report = Some(r);
                 }
                 Err(e) => {
                     send_msg(&tx, &ctx, WorkerMsg::Log(format!("{title} failed: {e}")));
@@ -871,6 +926,15 @@ pub fn start_diagnostic(state: &mut AppState, ctx: &egui::Context, action: Diagn
             Err(e) => format!("Health check failed: {e}"),
         };
         send_msg(&tx, &ctx, WorkerMsg::Log(line));
+        if action == DiagnosticAction::Recommended {
+            if let (Some(rep), Ok(snapshot)) = (repair_report.as_ref(), result.as_ref()) {
+                send_msg(
+                    &tx,
+                    &ctx,
+                    WorkerMsg::Log(recommended_workflow_summary(rep, &snapshot.report).into()),
+                );
+            }
+        }
         send_msg(&tx, &ctx, WorkerMsg::Health { generation, result });
     });
 }

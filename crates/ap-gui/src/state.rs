@@ -45,6 +45,7 @@ pub struct HealthSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticAction {
     Check,
+    Recommended,
     Recover,
     Heal,
     Purge,
@@ -649,12 +650,17 @@ impl AppState {
         self.health.as_ref()?.as_deref().ok()
     }
 
+    fn current_build_drift(&self) -> Option<&BuildDrift> {
+        self.health_snapshot()
+            .map(|s| &s.report.build_drift)
+            .or_else(|| self.inspection().map(|s| &s.build_drift))
+    }
+
     fn game_updated(&self) -> bool {
-        let drift = self
-            .inspection()
-            .map(|s| &s.build_drift)
-            .or_else(|| self.health_snapshot().map(|s| &s.report.build_drift));
-        matches!(drift, Some(BuildDrift::GameUpdated { .. }))
+        matches!(
+            self.current_build_drift(),
+            Some(BuildDrift::GameUpdated { .. })
+        )
     }
 
     /// Raise the update notice once per distinct drift, and drop it when interrupted or resolved.
@@ -663,10 +669,10 @@ impl AppState {
             self.build_notice = None;
             return;
         }
-        match self.inspection().map(|s| &s.build_drift) {
+        match self.current_build_drift().cloned() {
             Some(drift @ BuildDrift::GameUpdated { .. }) => {
                 self.build_notice =
-                    (self.acknowledged_drift.as_ref() != Some(drift)).then(|| drift.clone());
+                    (self.acknowledged_drift.as_ref() != Some(&drift)).then_some(drift);
             }
             Some(BuildDrift::Stock | BuildDrift::Aligned) => {
                 self.build_notice = None;
@@ -683,9 +689,9 @@ impl AppState {
     }
 
     pub fn assembly_sha(&self) -> Option<&str> {
-        self.inspection()
-            .and_then(|s| s.assembly_sha256.as_deref())
-            .or_else(|| self.health_snapshot()?.report.assembly_sha256.as_deref())
+        self.health_snapshot()
+            .and_then(|s| s.report.assembly_sha256.as_deref())
+            .or_else(|| self.inspection()?.assembly_sha256.as_deref())
     }
 
     pub fn profile_match(&self) -> Option<bool> {
@@ -702,6 +708,8 @@ impl AppState {
     pub fn primary_diagnostic_action(&self) -> DiagnosticAction {
         if self.install_status == InstallStatus::Interrupted {
             DiagnosticAction::Recover
+        } else if self.game_updated() {
+            DiagnosticAction::Recommended
         } else if self
             .health_snapshot()
             .is_some_and(|s| s.report.total_healable_archives() > 0)
@@ -719,9 +727,13 @@ impl AppState {
         let interrupted = self.install_status == InstallStatus::Interrupted;
         match action {
             DiagnosticAction::Check => true,
+            DiagnosticAction::Recommended => !interrupted && self.game_updated(),
             DiagnosticAction::Recover => interrupted,
             DiagnosticAction::Heal => {
-                !interrupted && self.primary_diagnostic_action() == DiagnosticAction::Heal
+                !interrupted
+                    && self
+                        .health_snapshot()
+                        .is_some_and(|s| s.report.total_healable_archives() > 0)
             }
             DiagnosticAction::Purge => {
                 !interrupted
@@ -987,6 +999,19 @@ impl AppState {
                 WorkerMsg::Health { generation, result } => {
                     if generation != self.folder_generation || !self.valid_game_dir {
                         continue;
+                    }
+                    if let (Some(previous), Ok(fresh)) = (self.inspection(), &result) {
+                        let r = &fresh.report;
+                        if r.assembly_sha256 != previous.assembly_sha256
+                            || r.build_drift != previous.build_drift
+                            || r.interrupted_transaction != previous.interrupted_transaction
+                            || r.repair_journal_present != previous.repair_journal_present
+                            || !r.packages.iter().all(|p| {
+                                p.active_version.as_ref() == previous.packages.get(&p.package)
+                            })
+                        {
+                            self.summary = None;
+                        }
                     }
                     self.health = Some(result);
                     self.refresh_install_status();
@@ -1443,6 +1468,7 @@ mod tests {
         assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Heal);
         assert!(state.can_diagnose(DiagnosticAction::Heal));
         assert!(state.can_diagnose(DiagnosticAction::Purge));
+        assert!(!state.can_diagnose(DiagnosticAction::Recommended));
         assert!(!state.can_diagnose(DiagnosticAction::Retire));
         report.build_drift = BuildDrift::GameUpdated {
             assembly_changed: true,
@@ -1451,14 +1477,68 @@ mod tests {
         publish(report);
         state.drain_messages();
         assert_eq!(state.install_status, InstallStatus::GameUpdated);
+        assert_eq!(
+            state.primary_diagnostic_action(),
+            DiagnosticAction::Recommended
+        );
+        assert!(state.can_diagnose(DiagnosticAction::Recommended));
+        assert!(state.can_diagnose(DiagnosticAction::Heal));
         assert!(state.can_diagnose(DiagnosticAction::Retire));
         assert!(state.begin_install_task("Repair", "Working"));
         tx.send(WorkerMsg::Done).unwrap();
         state.drain_messages();
         assert_eq!(state.primary_diagnostic_action(), DiagnosticAction::Check);
+        assert!(!state.can_diagnose(DiagnosticAction::Recommended));
         assert!(!state.can_diagnose(DiagnosticAction::Purge));
         assert!(!state.can_diagnose(DiagnosticAction::Retire));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_health_drift_overrides_stale_aligned_summary() {
+        use ap_core::engine::{PackageVersionDrift, PatchEngine};
+        let dir = stub_game_dir("stale-summary-vs-health");
+        let engine = PatchEngine::new(&dir, default_state_dir(&dir));
+        let base = inspect_stub(&dir);
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        publish_status(&mut state, &base, BuildDrift::Aligned);
+        assert_eq!(state.install_status, InstallStatus::Stock);
+        assert!(state.build_notice.is_none());
+
+        let drift = BuildDrift::GameUpdated {
+            assembly_changed: false,
+            changed_packages: vec![PackageVersionDrift {
+                package: "default_package".into(),
+                receipt_version: "3330236".into(),
+                current_version: "3386147".into(),
+            }],
+        };
+        let mut report = engine.inspect_health(Default::default()).unwrap();
+        report.build_drift = drift.clone();
+        let tx = state.sender();
+        tx.send(WorkerMsg::Health {
+            generation: state.folder_generation(),
+            result: Ok(Box::new(HealthSnapshot {
+                report,
+                purge_plan: Ok(vec![]),
+            })),
+        })
+        .unwrap();
+        state.drain_messages();
+
+        assert!(
+            state.summary.is_none(),
+            "stale aligned summary must be cleared when fresh health reports drift"
+        );
+        assert_eq!(state.install_status, InstallStatus::GameUpdated);
+        assert_eq!(state.build_notice, Some(drift));
+        assert_eq!(
+            state.primary_diagnostic_action(),
+            DiagnosticAction::Recommended
+        );
+        assert!(state.can_diagnose(DiagnosticAction::Recommended));
+        assert!(state.can_diagnose(DiagnosticAction::Retire));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
