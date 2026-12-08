@@ -25,6 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn load_and_validate_pack(path: &Path) -> Result<(LoadedDataPack, DataPackSummary), String> {
     let pack = load_data_pack_file(path, None)
@@ -760,6 +761,25 @@ pub fn refresh_status_if_needed(state: &mut AppState, ctx: &egui::Context) {
             .map_err(|e| e.to_string());
         send_msg(&tx, &ctx, WorkerMsg::Status(summary));
     });
+}
+
+const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Notice game, launcher, or CLI changes to the install while the window stays open: a cheap
+/// metadata stamp every few seconds, with the status refresh itself on a worker thread.
+pub fn poll_install_changes(
+    state: &mut AppState,
+    ctx: &egui::Context,
+    last_poll: &mut Option<Instant>,
+) {
+    let due = last_poll.is_none_or(|t| t.elapsed() >= INSTALL_POLL_INTERVAL);
+    if !state.game_dir.trim().is_empty() && (due || state.install_stamp_missing()) {
+        *last_poll = Some(Instant::now());
+        let game = PathBuf::from(state.game_dir.trim());
+        let stamp = PatchEngine::new(&game, default_state_dir(&game)).install_fingerprint();
+        state.observe_install_fingerprint(stamp);
+    }
+    ctx.request_repaint_after(INSTALL_POLL_INTERVAL);
 }
 
 fn inspect_health(engine: &PatchEngine) -> Result<Box<HealthSnapshot>, String> {

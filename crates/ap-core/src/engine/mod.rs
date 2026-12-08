@@ -21,7 +21,8 @@ use crate::settings::{
 };
 use crate::sources::TranslationOverlay;
 use crate::tx::{
-    InstallReceipt, ReceiptBuildIdentity, StagedFile, TransactionManager, REPAIR_JOURNAL_FILENAME,
+    InstallReceipt, ReceiptBuildIdentity, StagedFile, TransactionManager, RECEIPT_FILENAME,
+    REPAIR_JOURNAL_FILENAME,
 };
 use crate::yooasset::{discover_package_manifests, list_temp_part_files, KNOWN_YOO_PACKAGES};
 use baseline::BundleWorkspace;
@@ -263,6 +264,14 @@ pub struct ProgressEvent {
     pub message: String,
 }
 
+/// Returned by [`PatchEngine::install_fingerprint`]; two values differ when the game, the
+/// launcher, or another patcher process changed the installation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallFingerprint(Vec<(PathBuf, Option<FileStamp>)>);
+
+/// Length and modification time; `None` for a path that does not exist.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
 pub struct PatchEngine {
     pub game_root: PathBuf,
     pub state_dir: PathBuf,
@@ -299,6 +308,40 @@ impl PatchEngine {
 
     pub fn tx(&self) -> TransactionManager {
         TransactionManager::new(&self.game_root, &self.state_dir)
+    }
+
+    /// Size and modification time of the files and directories an `inspect_status` or health
+    /// result depends on, read without hashing. A launcher update rewrites `GameAssembly.dll` and
+    /// `manifest.json`; an in-game update adds manifests under `ManifestFiles/` and moves
+    /// downloads from `TempFiles/` into `BundleFiles/`, which changes those directories' mtimes.
+    pub fn install_fingerprint(&self) -> InstallFingerprint {
+        let data_dir = self.data_dir();
+        let mut paths = vec![
+            self.game_root.join("GameAssembly.dll"),
+            self.game_root.join("manifest.json"),
+            data_dir.clone(),
+            self.state_dir.clone(),
+            self.state_dir.join(RECEIPT_FILENAME),
+        ];
+        for pkg in KNOWN_YOO_PACKAGES {
+            let cache = data_dir.join(".res").join(pkg);
+            for sub in ["ManifestFiles", "BundleFiles", "TempFiles"] {
+                paths.push(cache.join(sub));
+            }
+            for part in list_temp_part_files(&data_dir, pkg) {
+                paths.push(cache.join("TempFiles").join(part));
+            }
+            paths.push(cache);
+        }
+        InstallFingerprint(
+            paths
+                .into_iter()
+                .map(|p| {
+                    let stamp = fs::metadata(&p).ok().map(|m| (m.len(), m.modified().ok()));
+                    (p, stamp)
+                })
+                .collect(),
+        )
     }
 
     /// Inspect an installation directory without modifying any files or creating state directories.
@@ -969,5 +1012,48 @@ impl PatchEngine {
 
         tx.finalize_recover_locked(&lock)?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_fingerprint_changes_only_when_watched_files_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("GameAssembly.dll"), b"asm-v1").unwrap();
+        let engine = PatchEngine::new(&root, tmp.path().join("state"));
+
+        let before = engine.install_fingerprint();
+        assert_eq!(before, engine.install_fingerprint());
+
+        // An unrelated file elsewhere in the game folder is ignored.
+        fs::write(root.join("notes.txt"), b"x").unwrap();
+        assert_eq!(before, engine.install_fingerprint());
+
+        // A finished in-game download creates BundleFiles/ and writes a bundle.
+        let bundles = root.join("AzurPromiliaJP_Data/.res/default_package/BundleFiles");
+        fs::create_dir_all(&bundles).unwrap();
+        fs::write(bundles.join("abc.r"), b"bundle").unwrap();
+        let downloaded = engine.install_fingerprint();
+        assert_ne!(before, downloaded);
+
+        // A launcher update rewrites GameAssembly.dll.
+        fs::write(root.join("GameAssembly.dll"), b"asm-v2-longer").unwrap();
+        let updated = engine.install_fingerprint();
+        assert_ne!(downloaded, updated);
+
+        // A growing .part file in TempFiles/ changes the stamp even if TempFiles mtime stays put.
+        let temp_dir = root.join("AzurPromiliaJP_Data/.res/default_package/TempFiles");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let part = temp_dir.join("active.part");
+        fs::write(&part, b"chunk-1").unwrap();
+        let part_started = engine.install_fingerprint();
+        assert_ne!(updated, part_started);
+        fs::write(&part, b"chunk-1-and-chunk-2").unwrap();
+        assert_ne!(part_started, engine.install_fingerprint());
     }
 }

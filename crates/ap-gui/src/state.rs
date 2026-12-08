@@ -1,7 +1,7 @@
 use crate::companion::DockView;
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::LoadedDataPack;
-use ap_core::engine::{BuildDrift, InstallStatus as CoreStatus, PatchOptions};
+use ap_core::engine::{BuildDrift, InstallFingerprint, InstallStatus as CoreStatus, PatchOptions};
 use ap_core::health::{InstallHealthReport, OverallHealth};
 use ap_core::prefs::{UserPrefs, PREFS_SCHEMA};
 use ap_core::settings::{detect_game_dir, is_valid_game_dir};
@@ -261,6 +261,10 @@ pub struct AppState {
     status_pending: bool,
     refreshing_status: bool,
     folder_generation: u64,
+    /// Install files as of the last status refresh or our own task; `None` re-baselines.
+    install_stamp: Option<InstallFingerprint>,
+    /// A changed stamp seen once, confirmed when the next poll sees it unchanged.
+    settling_stamp: Option<InstallFingerprint>,
     pub data_zip: String,
     pub selected_source: TranslationSourceId,
     pub selected_language: String,
@@ -412,6 +416,8 @@ impl AppState {
             status_pending: valid_game_dir,
             refreshing_status: false,
             folder_generation: 0,
+            install_stamp: None,
+            settling_stamp: None,
             data_zip,
             selected_source: TranslationSourceId::Lani27,
             selected_language: "en".into(),
@@ -588,6 +594,8 @@ impl AppState {
             && self.valid_game_dir
             && self.install_status == InstallStatus::Stock
             && self.summary.is_some()
+            && !self.status_pending
+            && !self.refreshing_status
             && !self.actions_blocked()
     }
 
@@ -611,6 +619,8 @@ impl AppState {
         self.folder_generation = self.folder_generation.wrapping_add(1);
         self.summary = None;
         self.health = None;
+        self.install_stamp = None;
+        self.settling_stamp = None;
         self.build_notice = None;
         self.acknowledged_drift = None;
         self.refresh_install_status();
@@ -743,6 +753,42 @@ impl AppState {
             }
             DiagnosticAction::Retire => !interrupted && self.game_updated(),
         }
+    }
+
+    /// Feed a periodic [`InstallFingerprint`] of the selected game folder. Once the game, the
+    /// launcher, or another process changes the install and the files stop changing for one poll
+    /// interval, drop the now-outdated health report and refresh the status. Returns true when it
+    /// queued a refresh. Our own tasks move the baseline instead.
+    pub fn observe_install_fingerprint(&mut self, stamp: InstallFingerprint) -> bool {
+        if self.game_dir.trim().is_empty() || self.is_busy() {
+            self.install_stamp = (!self.game_dir.trim().is_empty()).then_some(stamp);
+            self.settling_stamp = None;
+            return false;
+        }
+        let Some(baseline) = &self.install_stamp else {
+            self.install_stamp = Some(stamp);
+            return false;
+        };
+        if *baseline == stamp {
+            self.settling_stamp = None;
+            return false;
+        }
+        if self.settling_stamp.as_ref() != Some(&stamp) {
+            self.settling_stamp = Some(stamp);
+            return false;
+        }
+        self.install_stamp = self.settling_stamp.take();
+        self.health = None;
+        self.refresh_install_status();
+        if !self.valid_game_dir {
+            self.summary = None;
+        }
+        self.status_pending = self.valid_game_dir;
+        true
+    }
+
+    pub fn install_stamp_missing(&self) -> bool {
+        !self.game_dir.trim().is_empty() && self.install_stamp.is_none()
     }
 
     pub fn begin_status_refresh(&mut self) -> bool {
@@ -1103,6 +1149,9 @@ impl AppState {
                 }
                 WorkerMsg::Done => {
                     self.busy = None;
+                    // The task's last writes may postdate the last poll; re-baseline next poll.
+                    self.install_stamp = None;
+                    self.settling_stamp = None;
                     self.refresh_install_status();
                     if self.pending_restart.is_none() {
                         self.status_pending = self.valid_game_dir;
@@ -1538,6 +1587,69 @@ mod tests {
         );
         assert!(state.can_diagnose(DiagnosticAction::Recommended));
         assert!(state.can_diagnose(DiagnosticAction::Retire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_install_change_refreshes_status_once_files_settle() {
+        use ap_core::engine::PatchEngine;
+        let dir = std::env::temp_dir().join(format!("ap-gui-stamp-{}", std::process::id()));
+        let bundles = dir.join("AzurPromiliaJP_Data/.res/default_package/BundleFiles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub").unwrap();
+        let engine = PatchEngine::new(&dir, default_state_dir(&dir));
+        let mut state = AppState::new_headless(dir.display().to_string(), String::new());
+        let tx = state.sender();
+        assert!(state.begin_status_refresh());
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        state.drain_messages();
+
+        assert!(state.install_stamp_missing());
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        state.health = Some(Err("health report from before the game download".into()));
+
+        // Files are still changing: vary GameAssembly.dll length so each poll differs
+        // deterministically without depending on coarse filesystem timestamp ticks.
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub-1").unwrap();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub-12").unwrap();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(state.health.is_some());
+
+        // Unchanged for one interval: the old health report goes and status refreshes.
+        assert!(state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(state.health.is_none());
+        assert!(state.begin_status_refresh());
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        state.drain_messages();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+
+        // Temporary invalidity (e.g. launcher replacing GameAssembly.dll) keeps polling and
+        // recovers once the DLL returns.
+        std::fs::remove_file(dir.join("GameAssembly.dll")).unwrap();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(!state.valid_game_dir);
+        std::fs::write(dir.join("GameAssembly.dll"), b"stub-restored").unwrap();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(state.observe_install_fingerprint(engine.install_fingerprint()));
+        assert!(state.valid_game_dir);
+        assert!(state.begin_status_refresh());
+        drop(DoneGuard::status(tx.clone(), NoopRepaint));
+        state.drain_messages();
+
+        // Our own task's writes move the baseline instead of triggering a refresh.
+        assert!(state.begin_install_task("Applying", "..."));
+        std::fs::write(bundles.join("c.r"), b"c").unwrap();
+        assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        std::fs::write(bundles.join("d.r"), b"d").unwrap();
+        tx.send(WorkerMsg::Done).unwrap();
+        state.drain_messages();
+        assert!(state.install_stamp_missing());
+        for _ in 0..3 {
+            assert!(!state.observe_install_fingerprint(engine.install_fingerprint()));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

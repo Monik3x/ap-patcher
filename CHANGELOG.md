@@ -2,6 +2,12 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [Unreleased]
+
+### Fixed
+
+- **Game updates noticed while the patcher stays open.** The GUI and launcher bar now watch the game folder (file sizes and timestamps only, every few seconds) and re-check the install once a launcher update, in-game download, or another patcher process finishes changing it. Previously an update was only noticed after restarting the patcher, and Diagnostics kept showing the archives as missing after the game had downloaded them.
+
 ## [0.9.1] - 2026-12-07
 
 ### Added

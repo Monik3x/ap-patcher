@@ -12,6 +12,7 @@ use eframe::egui;
 use state::{AppState, CloseAction};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct LaunchArgs {
@@ -39,6 +40,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> LaunchArgs {
 struct PatcherApp {
     state: AppState,
     dock: Option<Arc<DockShared>>,
+    last_install_poll: Option<Instant>,
 }
 
 impl PatcherApp {
@@ -52,7 +54,11 @@ impl PatcherApp {
                 let ctx = cc.egui_ctx.clone();
                 companion::spawn_dock_thread(hwnd, move || ctx.request_repaint())
             });
-        Self { state, dock }
+        Self {
+            state,
+            dock,
+            last_install_poll: None,
+        }
     }
 
     fn restart_into_update(&mut self, ctx: &egui::Context) -> bool {
@@ -130,6 +136,7 @@ impl eframe::App for PatcherApp {
             ui::render_central_panel(&mut self.state, ctx);
             ui::render_build_notice(&mut self.state, ctx);
         }
+        worker::poll_install_changes(&mut self.state, ctx, &mut self.last_install_poll);
         worker::refresh_status_if_needed(&mut self.state, ctx);
         worker::check_updates_if_needed(&mut self.state, ctx);
         if self.state.should_auto_patch_on_attach() {
