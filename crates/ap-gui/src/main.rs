@@ -194,6 +194,8 @@ fn main() -> eframe::Result<()> {
             .with_decorations(false)
             .with_taskbar(false)
             .with_active(false)
+            // Created on top, never lowered: see `companion::DockCommand`.
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
     } else {
         egui::ViewportBuilder::default()
             .with_inner_size([880.0, 680.0])

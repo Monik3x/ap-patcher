@@ -7,6 +7,7 @@ Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` ta
 ### Fixed
 
 - **Game updates noticed while the patcher stays open.** The GUI and launcher bar now watch the game folder (file sizes and timestamps only, every few seconds) and re-check the install once a launcher update, in-game download, or another patcher process finishes changing it. Previously an update was only noticed after restarting the patcher, and Diagnostics kept showing the archives as missing after the game had downloaded them.
+- **Launcher bar vanishing after alt-tab.** Windows will not raise a normal window above the elevated Yostar launcher once it has focus, so the bar lowered for another app could not come back on top. The bar is now created always-on-top and hides while another app is active instead.
 
 ## [0.9.1] - 2026-12-07
 

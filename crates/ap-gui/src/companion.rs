@@ -78,10 +78,12 @@ pub enum LauncherObservation {
     },
 }
 
+/// Our window is created always-on-top and stays that way: Windows refuses to raise it again
+/// while the elevated launcher holds the foreground, so we hide it instead of lowering it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockCommand {
     Hide,
-    ShowAt { rect: RectI, topmost: bool },
+    ShowAt { rect: RectI },
     CloseCompanion,
 }
 
@@ -155,8 +157,8 @@ pub struct CompanionTracker {
     pub view: DockView,
     pub seen_launcher: bool,
     pub grace_deadline_passed: bool,
-    /// Last applied `(rect, topmost, visible)`.
-    pub last_applied: Option<(RectI, bool, bool)>,
+    /// Last applied `(rect, visible)`.
+    pub last_applied: Option<(RectI, bool)>,
 }
 
 impl CompanionTracker {
@@ -170,8 +172,8 @@ impl CompanionTracker {
         }
     }
 
-    /// `busy` keeps a running task's progress on screen when the launcher hides; `elapsed` is the
-    /// time since the companion started.
+    /// `busy` keeps a running task's progress on screen when the launcher minimizes only while
+    /// our own window is foreground; `elapsed` is the time since the companion started.
     pub fn decide(
         &mut self,
         observation: LauncherObservation,
@@ -194,15 +196,10 @@ impl CompanionTracker {
             LauncherObservation::HiddenOrMinimized { .. } => {
                 self.seen_launcher = true;
                 self.attached = false;
-                if busy || matches!(self.last_applied, Some((_, _, false))) {
+                if busy && own_is_foreground {
                     return None;
                 }
-                let (rect, topmost) = self
-                    .last_applied
-                    .map(|(r, t, _)| (r, t))
-                    .unwrap_or_default();
-                self.last_applied = Some((rect, topmost, false));
-                Some(DockCommand::Hide)
+                self.hide()
             }
             LauncherObservation::Visible {
                 rect,
@@ -213,33 +210,29 @@ impl CompanionTracker {
                 ..
             } => {
                 self.seen_launcher = true;
-                if game_is_foreground && !busy {
-                    self.attached = false;
-                    if matches!(self.last_applied, Some((_, _, false))) {
-                        return None;
-                    }
-                    let (prev_rect, prev_topmost) = self
-                        .last_applied
-                        .map(|(r, t, _)| (r, t))
-                        .unwrap_or_default();
-                    self.last_applied = Some((prev_rect, prev_topmost, false));
-                    return Some(DockCommand::Hide);
-                }
                 self.attached = !game_is_foreground;
-                let topmost = if game_is_foreground {
-                    own_is_foreground
-                } else {
-                    launcher_is_foreground || own_is_foreground
-                };
+                // Any other foreground window, the game included, would sit under an
+                // always-on-top bar, so step aside until the launcher or we are active again.
+                if !(launcher_is_foreground || own_is_foreground) {
+                    return self.hide();
+                }
                 let rect = compute_dock_rect(self.view, rect, work_area, dpi_scale);
-                let next = (rect, topmost, true);
-                if self.last_applied == Some(next) {
+                if self.last_applied == Some((rect, true)) {
                     return None;
                 }
-                self.last_applied = Some(next);
-                Some(DockCommand::ShowAt { rect, topmost })
+                self.last_applied = Some((rect, true));
+                Some(DockCommand::ShowAt { rect })
             }
         }
+    }
+
+    fn hide(&mut self) -> Option<DockCommand> {
+        if matches!(self.last_applied, Some((_, false))) {
+            return None;
+        }
+        let rect = self.last_applied.map(|(r, _)| r).unwrap_or_default();
+        self.last_applied = Some((rect, false));
+        Some(DockCommand::Hide)
     }
 }
 
@@ -283,25 +276,23 @@ mod win {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, GetExitCodeProcess, OpenEventW, OpenMutexW, OpenProcess,
-        OpenProcessToken, QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent,
-        WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, SetWindowPos, ShowWindowAsync,
+        DispatchMessageW, EnumWindows, GetForegroundWindow, GetWindow, GetWindowPlacement,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        MsgWaitForMultipleObjects, PeekMessageW, SetWindowPos, ShowWindowAsync,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
-        WINEVENT_OUTOFCONTEXT, WS_EX_TOPMOST,
+        EVENT_SYSTEM_MINIMIZESTART, GW_OWNER, HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+        WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
     };
 
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -360,35 +351,6 @@ mod win {
             } else {
                 ProcessKind::Other
             }
-        }
-    }
-
-    /// True if our unelevated process can position its window relative to `hwnd` without UIPI
-    /// silently rejecting `SetWindowPos(own, hwnd, ...)` or promoting us back to topmost.
-    fn can_zorder_behind(hwnd: HWND) -> bool {
-        if hwnd.is_null() {
-            return false;
-        }
-        // SAFETY: read-only style and token queries; all opened handles are closed below.
-        unsafe {
-            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0 {
-                return false;
-            }
-            let pid = window_pid(hwnd);
-            if pid == 0 {
-                return false;
-            }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if process.is_null() {
-                return false;
-            }
-            let mut token: HANDLE = std::ptr::null_mut();
-            let accessible = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
-            if accessible && !token.is_null() {
-                CloseHandle(token);
-            }
-            CloseHandle(process);
-            accessible
         }
     }
 
@@ -602,48 +564,21 @@ mod win {
                 DockCommand::Hide => {
                     ShowWindowAsync(hwnd, SW_HIDE);
                 }
-                DockCommand::ShowAt { rect, topmost } => {
+                DockCommand::ShowAt { rect } => {
                     if IsWindowVisible(hwnd) == 0 {
                         ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
                     }
-                    let after = if topmost {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_NOTOPMOST
-                    };
+                    // HWND_TOPMOST only re-asserts the band the window was created in; Windows
+                    // ignores it without foreground rights, which is why we never leave it.
                     SetWindowPos(
                         hwnd,
-                        after,
+                        HWND_TOPMOST,
                         rect.left,
                         rect.top,
                         rect.width(),
                         rect.height(),
                         SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
-                    if !topmost {
-                        // Leaving topmost puts us at the top of the non-topmost band. Tuck behind
-                        // a same-IL non-topmost foreground window when UIPI permits it; otherwise
-                        // (elevated apps like the game, or topmost windows) drop to HWND_BOTTOM so
-                        // we never remain painted over the active window.
-                        let foreground = GetForegroundWindow();
-                        let z_after = if !foreground.is_null()
-                            && foreground != hwnd
-                            && can_zorder_behind(foreground)
-                        {
-                            foreground
-                        } else {
-                            HWND_BOTTOM
-                        };
-                        SetWindowPos(
-                            hwnd,
-                            z_after,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                        );
-                    }
                 }
                 DockCommand::CloseCompanion => {
                     if IsWindowVisible(hwnd) == 0 {
@@ -732,7 +667,7 @@ mod win {
                     DockView::Bar
                 };
                 // A DPI change lets Windows resize us; re-assert the docked size when that happens.
-                if let Some((rect, _, true)) = tracker.last_applied {
+                if let Some((rect, true)) = tracker.last_applied {
                     let mut own: RECT = unsafe { std::mem::zeroed() };
                     // SAFETY: `own` is a valid out pointer for our own window.
                     if unsafe { GetWindowRect(own_hwnd as HWND, &mut own) } != 0 {
@@ -742,6 +677,8 @@ mod win {
                         }
                     }
                 }
+                // Only our own HWND: an unowned native file picker is non-topmost, so hiding our
+                // AlwaysOnTop window while it is active keeps the dialog unobstructed.
                 // SAFETY: no arguments.
                 let own_foreground = unsafe { GetForegroundWindow() } == own_hwnd as HWND;
                 let observation = probe.observe();
@@ -1206,44 +1143,59 @@ mod tests {
 
         let first = t.decide(visible(launcher, work, 1.0, true), false, false, zero);
         let bar = compute_dock_rect(DockView::Bar, launcher, work, 1.0);
-        assert_eq!(
-            first,
-            Some(DockCommand::ShowAt {
-                rect: bar,
-                topmost: true
-            })
-        );
+        assert_eq!(first, Some(DockCommand::ShowAt { rect: bar }));
         assert!(t.attached && t.seen_launcher);
         assert_eq!(
             t.decide(visible(launcher, work, 1.0, true), false, false, zero),
             None
         );
-
-        // Neither window focused: drop topmost so other apps can cover us.
-        assert_eq!(
-            t.decide(visible(launcher, work, 1.0, false), false, false, zero),
-            Some(DockCommand::ShowAt {
-                rect: bar,
-                topmost: false
-            })
-        );
-        // Our own window focused keeps us above the launcher.
+        // Focus moving from the launcher to our own bar keeps us where we are.
         assert_eq!(
             t.decide(visible(launcher, work, 1.0, false), false, true, zero),
+            None
+        );
+
+        // Dragging the launcher moves us with it.
+        let moved = RectI::from_xywh(launcher.left + 40, launcher.top + 30, 1300, 754);
+        assert_eq!(
+            t.decide(visible(moved, work, 1.0, true), false, false, zero),
             Some(DockCommand::ShowAt {
-                rect: bar,
-                topmost: true
+                rect: compute_dock_rect(DockView::Bar, moved, work, 1.0)
             })
         );
 
         t.view = DockView::Expanded;
-        let expanded = compute_dock_rect(DockView::Expanded, launcher, work, 1.0);
+        let expanded = compute_dock_rect(DockView::Expanded, moved, work, 1.0);
         assert_eq!(
-            t.decide(visible(launcher, work, 1.0, false), false, true, zero),
-            Some(DockCommand::ShowAt {
-                rect: expanded,
-                topmost: true
-            })
+            t.decide(visible(moved, work, 1.0, false), false, true, zero),
+            Some(DockCommand::ShowAt { rect: expanded })
+        );
+    }
+
+    #[test]
+    fn tracker_steps_aside_for_other_apps_and_returns_with_the_launcher() {
+        // Alt-tab launcher -> browser -> launcher. Windows will not raise our window again while
+        // the elevated launcher is foreground, so we must hide rather than drop below the browser.
+        let work = RectI::new(0, 0, 1920, 1040);
+        let launcher = centered_launcher(work, 1.0);
+        let zero = Duration::ZERO;
+        let bar = compute_dock_rect(DockView::Bar, launcher, work, 1.0);
+        let mut t = CompanionTracker::new(DockView::Bar);
+
+        t.decide(visible(launcher, work, 1.0, true), false, false, zero);
+        assert_eq!(
+            t.decide(visible(launcher, work, 1.0, false), false, false, zero),
+            Some(DockCommand::Hide)
+        );
+        assert!(t.attached, "the launcher is still on screen");
+        assert_eq!(
+            t.decide(visible(launcher, work, 1.0, false), true, false, zero),
+            None,
+            "a running task does not float an always-on-top bar over other apps"
+        );
+        assert_eq!(
+            t.decide(visible(launcher, work, 1.0, true), false, false, zero),
+            Some(DockCommand::ShowAt { rect: bar })
         );
     }
 
@@ -1268,14 +1220,22 @@ mod tests {
             Some(DockCommand::ShowAt { .. })
         ));
 
-        // Launcher minimizes on game start while a patch runs: stay visible with progress.
+        // Launcher minimizes while a task runs: stay visible only while our window is foreground,
+        // otherwise hide so the always-on-top bar never floats over the game or another app.
         let mut busy = CompanionTracker::new(DockView::Bar);
         busy.decide(visible(launcher, work, 1.0, true), true, false, zero);
-        assert_eq!(busy.decide(hidden, true, false, zero), None);
-        assert!(matches!(busy.last_applied, Some((_, _, true))));
-        // Once the task ends the companion follows the hidden launcher.
+        assert_eq!(busy.decide(hidden, true, true, zero), None);
+        assert!(matches!(busy.last_applied, Some((_, true))));
         assert_eq!(
-            busy.decide(hidden, false, false, zero),
+            busy.decide(hidden, true, false, zero),
+            Some(DockCommand::Hide)
+        );
+        // Once the task ends the companion follows the hidden launcher.
+        let mut busy_done = CompanionTracker::new(DockView::Bar);
+        busy_done.decide(visible(launcher, work, 1.0, true), true, false, zero);
+        assert_eq!(busy_done.decide(hidden, true, true, zero), None);
+        assert_eq!(
+            busy_done.decide(hidden, false, true, zero),
             Some(DockCommand::Hide)
         );
 
@@ -1299,7 +1259,7 @@ mod tests {
         assert_eq!(t.decide(game_fg, false, false, zero), None);
         assert!(matches!(
             t.decide(visible(launcher, work, 1.0, true), false, false, zero),
-            Some(DockCommand::ShowAt { topmost: true, .. })
+            Some(DockCommand::ShowAt { .. })
         ));
     }
 
