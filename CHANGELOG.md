@@ -2,7 +2,7 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
-## [Unreleased]
+## [0.9.2] - 2026-12-09
 
 ### Fixed
 
