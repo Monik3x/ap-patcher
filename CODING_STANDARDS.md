@@ -33,4 +33,5 @@ Keep domain logic separated by responsibility instead of regrowing monolithic fi
 
 - **Keep the working tree clean.** Own the repo state at all times; remove scratch files, stray logs, and partial edits before finishing.
 - **Make small, logically scoped commits.** Commit after each coherent stage or concern rather than bundling refactors, features, formatting sweeps, and doc updates into one mega-diff.
+- **Write concise commit messages.** Use an imperative subject line (under 72 characters, no trailing period). Omit the body when the subject and diff speak for themselves (docs, release bumps, simple cleanups). When the *why* is non-obvious (root cause, platform quirk, or trade-off), add a 1–3 sentence body instead of narrating the diff.
 - **Keep proprietary artifacts out of git.** Local game files, upstream binaries, and temporary verification runs stay under gitignored `.local-re/`.
