@@ -2,6 +2,12 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [0.9.3] - 2026-12-10
+
+### Fixed
+
+- **Base pack channel sync.** Added `gameplay-positioned-text-flow-v1` and `gameplay-ruby-inline-v1` to the engine's supported capabilities so syncing Lani27's `full-review-20261210` base pack (JP build `3421686`, 72,244 entries, 75 declarative UI layouts) succeeds instead of failing with `AP-VERSION`.
+
 ## [0.9.2] - 2026-12-09
 
 ### Fixed
