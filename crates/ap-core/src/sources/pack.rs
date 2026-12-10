@@ -115,7 +115,7 @@ pub const KNOWN_TRANSLATION_SOURCES: &[TranslationSourceDescriptor] = &[
         license: "Upstream community (NOASSERTION)",
         sync_method: "channel.json + languages.json (SHA-256 verified)",
         pinned_commit: None,
-        summary: "Canonical base pack (72.2k entries, 89 graphics, 74 UI layouts, 28 mods, news) plus hosted DE/ES/FR/ID/PT-BR overlays.",
+        summary: "Canonical base pack (72.2k entries, 89 graphics, 75 UI layouts, 28 mods, news) plus hosted DE/ES/FR/ID/PT-BR overlays.",
         caveat: "Required base zip (english-data.zip) supplies mapping.json and fallback rows for all other sources. Thai/Korean SDF font packs are not yet supported.",
     },
     TranslationSourceDescriptor {

@@ -49,6 +49,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "declarative-mapping-v1",
     "declarative-static-ui-locations-v1",
     "gameplay-label-wrap-v1",
+    "gameplay-positioned-text-flow-v1",
+    "gameplay-ruby-inline-v1",
     "mmap-jp-v1",
     "source-context-sha256",
     "unity-startup-sdk-v1",
@@ -834,9 +836,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_capabilities_accepts_duel_card_tag_bounds_and_rejects_unknown() {
+    fn check_capabilities_accepts_base_pack_capabilities_and_rejects_unknown() {
         check_capabilities(
             &[
+                "gameplay-label-wrap-v1".into(),
+                "gameplay-positioned-text-flow-v1".into(),
+                "gameplay-ruby-inline-v1".into(),
                 "unity-duel-card-tag-bounds-v1".into(),
                 "unity-duel-tag-stacking-v1".into(),
             ],
@@ -849,5 +854,78 @@ mod tests {
         assert!(err.to_string().contains("future-unknown-cap-v1"));
 
         assert!(check_capabilities(&[], ENGINE_VERSION + 1).is_err());
+    }
+
+    #[test]
+    fn catalog_index_prefers_display_en_for_ruby_and_positioned_text_and_keeps_en_reference() {
+        let src_sha = sha256_hex(b"jp-source");
+        let en_ruby = "Previous <ruby=Hawkgal>Hawk Lord</ruby>!";
+        let display_ruby = "Previous Hawk Lord (Hawkgal)!";
+        let en_pos = "No.<pos=5em>Name";
+        let display_pos = "No. — Name";
+
+        let catalog = TranslationCatalog {
+            schema: 1,
+            language: "en".into(),
+            source_locale: "jp".into(),
+            policy: String::new(),
+            minimum_engine: ENGINE_VERSION,
+            required_capabilities: vec![
+                "gameplay-positioned-text-flow-v1".into(),
+                "gameplay-ruby-inline-v1".into(),
+            ],
+            entries: vec![
+                CatalogEntry {
+                    table: "gameplay".into(),
+                    key: "ruby_key".into(),
+                    source_sha256: src_sha.clone(),
+                    en: en_ruby.into(),
+                    display_en: Some(display_ruby.into()),
+                },
+                CatalogEntry {
+                    table: "gameplay".into(),
+                    key: "pos_key".into(),
+                    source_sha256: src_sha.clone(),
+                    en: en_pos.into(),
+                    display_en: Some(display_pos.into()),
+                },
+            ],
+            graphics: Vec::new(),
+            metadata: None,
+            normalization: None,
+        };
+
+        let en_index = CatalogIndex::build(&catalog, None).expect("build EN index");
+        assert_eq!(
+            en_index.lookup("gameplay", "ruby_key", &src_sha),
+            Some(display_ruby)
+        );
+        assert_eq!(
+            en_index.lookup("gameplay", "pos_key", &src_sha),
+            Some(display_pos)
+        );
+
+        // Community overlay reference_sha256 hashes clean `en`, not `display_en`.
+        let overlay = CommunityLanguagePack {
+            schema: 1,
+            language: "es".into(),
+            language_name: Some("Español".into()),
+            entries: vec![CommunityPackEntry {
+                table: "gameplay".into(),
+                key: "ruby_key".into(),
+                source_sha256: src_sha.clone(),
+                reference_sha256: Some(sha256_hex(en_ruby.as_bytes())),
+                text: "Anterior Señor Halcón (Hawkgal)!".into(),
+            }],
+        };
+        let es_index = CatalogIndex::build(&catalog, Some(&overlay)).expect("build ES index");
+        assert_eq!(
+            es_index.lookup("gameplay", "ruby_key", &src_sha),
+            Some("Anterior Señor Halcón (Hawkgal)!")
+        );
+        assert_eq!(
+            es_index.lookup("gameplay", "pos_key", &src_sha),
+            Some(display_pos)
+        );
     }
 }

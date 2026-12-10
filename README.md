@@ -14,7 +14,7 @@ Lani27 packs are checked against the SHA-256 digests published in its `channel.j
 
 | Source ID | Project | Languages | Upstream license | Notes |
 | --- | --- | --- | --- | --- |
-| `lani27` | [Lani27/azur-promilia-english-patch](https://github.com/Lani27/azur-promilia-english-patch) | `en`, `de`, `es`, `fr`, `id`, `pt-BR` | Upstream community | Base pack (72.2k text rows, 89 UI graphics, 74 UI layouts, 28 mods, news) plus hosted language overlays. Thai/Korean SDF font packs (`th`/`ko`) are not yet supported. |
+| `lani27` | [Lani27/azur-promilia-english-patch](https://github.com/Lani27/azur-promilia-english-patch) | `en`, `de`, `es`, `fr`, `id`, `pt-BR` | Upstream community | Base pack (72.2k text rows, 89 UI graphics, 75 UI layouts, 28 mods, news) plus hosted language overlays. Thai/Korean SDF font packs (`th`/`ko`) are not yet supported. |
 | `kibotl` | [KiboTL/text](https://github.com/KiboTL/text) | `en`, `ru` | Undeclared | Broadest structured corpus (180k JP-source rows across gameplay, static UI, and startup). Only source with Russian. |
 | `ph1-st` | [ph1-st/ap-mod-launcher](https://github.com/ph1-st/ap-mod-launcher) | `en` | MIT | Curated acedy/phist English corpus (74.1k gameplay, 3.6k static UI, 83 startup). |
 | `kowa-lski` | [kowa-lski/azur-en-patch](https://gitlab.com/kowa-lski/azur-en-patch) | `en` | AGPL-3.0 | Editorially reviewed English corpus (76.8k exact JP strings across 8 override layers) with its own terminology set. |
