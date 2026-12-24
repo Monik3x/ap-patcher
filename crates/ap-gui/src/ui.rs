@@ -5,6 +5,7 @@ use crate::state::{AppState, InstallStatus, PathField, Tab, UpdateState};
 use crate::theme::{self, palette, Tone};
 use crate::worker;
 use ap_core::catalog::KNOWN_MOD_FEATURES;
+use ap_core::hotfix::{CAPTURE_BOOK_RANGE_LIMITS, EGG_HUD_RANGE_LIMITS, HUD_RANGE_LIMITS};
 use ap_core::settings::detect_game_dir;
 use ap_core::sources::KNOWN_TRANSLATION_SOURCES;
 pub use diagnostics::render_build_notice;
@@ -726,11 +727,13 @@ fn render_mods_tab(state: &mut AppState, ui: &mut Ui, busy: bool) {
                 &mut state.enable_news_cache,
                 "Translate public JP announcements into HTTPCache",
             );
-            theme::checkbox(
-                ui,
-                &mut state.enable_full_text,
-                "Full-text camera hook (requires managed HybridCLR helper in LocalLow)",
-            );
+            ui.add_enabled_ui(!state.full_text_locked(), |ui| {
+                theme::checkbox(
+                    ui,
+                    &mut state.enable_full_text,
+                    "Full-text camera hook (requires managed HybridCLR helper in LocalLow)",
+                );
+            });
         });
 
         theme::divider(ui);
@@ -793,5 +796,61 @@ fn render_mods_tab(state: &mut AppState, ui: &mut Ui, busy: bool) {
                 );
             });
         });
+
+        theme::divider(ui);
+
+        theme::section(ui, |ui| render_kibo_hud_section(state, ui));
+    });
+}
+
+fn render_kibo_hud_section(state: &mut AppState, ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.y = 7.0;
+    theme::section_eyebrow(ui, "Kibo HUD Overlays (HybridCLR)");
+    if state.kibo_hud.any_enabled() || state.enable_full_text {
+        ui.label(
+            RichText::new("Cannot be used together with the full-text camera hook.")
+                .size(12.0)
+                .color(palette::TEXT_MUTED),
+        );
+    }
+    ui.add_space(2.0);
+    ui.add_enabled_ui(!state.kibo_hud_locked(), |ui| {
+        let kibo = &mut state.kibo_hud;
+        for (enabled, label, meters, limits) in [
+            (
+                &mut kibo.hud_range,
+                "Show special Kibo on the HUD from farther away",
+                &mut kibo.hud_range_m,
+                HUD_RANGE_LIMITS,
+            ),
+            (
+                &mut kibo.capture_book,
+                "Mark nearby Kibo not yet caught 5 times",
+                &mut kibo.capture_book_range_m,
+                CAPTURE_BOOK_RANGE_LIMITS,
+            ),
+            (
+                &mut kibo.egg_hud,
+                "Mark Kibo eggs in the open world",
+                &mut kibo.egg_hud_range_m,
+                EGG_HUD_RANGE_LIMITS,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                theme::checkbox(ui, enabled, label);
+                ui.add_space(8.0);
+                ui.add_enabled(
+                    *enabled,
+                    egui::Slider::new(meters, limits)
+                        .logarithmic(true)
+                        .suffix(" m"),
+                );
+            });
+        }
+        theme::checkbox(
+            ui,
+            &mut kibo.debug_log,
+            "Write Kibo HUD diagnostics to Player.log",
+        );
     });
 }

@@ -6,6 +6,7 @@ use ap_core::channel::{
     DEFAULT_CHANNEL_URL, DEFAULT_LANGUAGES_URL,
 };
 use ap_core::engine::{BuildDrift, PatchEngine, PatchOptions};
+use ap_core::hotfix::KiboHudOptions;
 use ap_core::news::verify_live_news;
 use ap_core::repair::CacheRepairOptions;
 use ap_core::selftest::run_synthetic_self_test;
@@ -17,7 +18,7 @@ use ap_core::updater::{
     apply_release_zip_to_dir, check_latest_release, cleanup_stale_update_files,
     download_and_verify_release, UpdateCheckResult,
 };
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use inspect::{run_inspect, InspectCommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -120,6 +121,8 @@ enum Command {
         no_ui_layouts: bool,
         #[arg(long)]
         no_graphics: bool,
+        #[command(flatten)]
+        kibo_hud: KiboHudArgs,
     },
     /// Restore byte-exact Japanese game files from the patcher receipt
     Restore {
@@ -164,6 +167,51 @@ enum Command {
         #[command(subcommand)]
         cmd: InspectCommand,
     },
+}
+
+/// Kibo HUD mods, deployed as a HybridCLR hotfix. They cannot be combined with --full-text.
+#[derive(Args, Debug, Default)]
+struct KiboHudArgs {
+    /// Show special Kibo on the HUD from farther away
+    #[arg(long)]
+    kibo_hud_range: bool,
+    /// Range in meters (50-50000, default 5000); implies --kibo-hud-range
+    #[arg(long, value_name = "METERS")]
+    kibo_hud_range_m: Option<u32>,
+    /// Mark nearby Kibo whose capture record is below 5/5
+    #[arg(long)]
+    kibo_capture_book: bool,
+    /// Range in meters (50-6000, default 1500); implies --kibo-capture-book
+    #[arg(long, value_name = "METERS")]
+    kibo_capture_book_range_m: Option<u32>,
+    /// Mark Kibo eggs in the open world
+    #[arg(long)]
+    kibo_egg_hud: bool,
+    /// Range in meters (50-50000, default 5000); implies --kibo-egg-hud
+    #[arg(long, value_name = "METERS")]
+    kibo_egg_hud_range_m: Option<u32>,
+    /// Write Kibo HUD diagnostics to the game's Player.log
+    #[arg(long)]
+    kibo_hud_debug: bool,
+}
+
+impl From<KiboHudArgs> for KiboHudOptions {
+    fn from(args: KiboHudArgs) -> Self {
+        let defaults = Self::default();
+        Self {
+            hud_range: args.kibo_hud_range || args.kibo_hud_range_m.is_some(),
+            hud_range_m: args.kibo_hud_range_m.unwrap_or(defaults.hud_range_m),
+            capture_book: args.kibo_capture_book || args.kibo_capture_book_range_m.is_some(),
+            capture_book_range_m: args
+                .kibo_capture_book_range_m
+                .unwrap_or(defaults.capture_book_range_m),
+            egg_hud: args.kibo_egg_hud || args.kibo_egg_hud_range_m.is_some(),
+            egg_hud_range_m: args
+                .kibo_egg_hud_range_m
+                .unwrap_or(defaults.egg_hud_range_m),
+            debug_log: args.kibo_hud_debug,
+        }
+    }
 }
 
 fn run(cli: Cli) -> ap_core::error::Result<()> {
@@ -470,6 +518,7 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
             news,
             no_ui_layouts,
             no_graphics,
+            kibo_hud,
         } => {
             let st = state_dir.unwrap_or_else(|| default_state_dir(&game_dir));
             let pack = load_data_pack_file(&zip, None)?;
@@ -519,7 +568,9 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 disable_taa,
                 mob_distance_increase: mob_distance,
                 optional_features: mods,
+                kibo_hud: kibo_hud.into(),
             };
+            let kibo_hud_mods = opts.kibo_hud.active_mod_names();
             let mut engine = PatchEngine::new(&game_dir, &st);
             if let Some(uc) = user_cache_dir {
                 engine = engine.with_user_cache_dir(uc);
@@ -556,6 +607,9 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 );
                 println!("  Graphics:       {} replaced", report.graphics_replaced);
                 println!("  Full-text hook: {}", report.full_text_hooked);
+                if report.kibo_hud_deployed {
+                    println!("  Kibo HUD mods:  {}", kibo_hud_mods.join(", "));
+                }
                 println!("  Disable TAA:    {}", report.taa_disabled);
                 if let Some(d) = report.mob_distance_value {
                     println!("  Mob distance:   set to {d}");
@@ -693,6 +747,7 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                     "  Crash-recovery WAL:   {}",
                     report.interrupted_recovery_verified
                 );
+                println!("  Kibo HUD hotfix:      {}", report.kibo_hud_verified);
             }
         }
         Command::SelfUpdate { check } => run_self_update(check, cli.json)?,
@@ -771,5 +826,32 @@ fn main() -> ExitCode {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kibo_hud(args: &[&str]) -> KiboHudOptions {
+        let base = ["ap-patch", "apply", "--game-dir", "g", "--zip", "z"];
+        match Cli::try_parse_from(base.iter().chain(args)).unwrap().cmd {
+            Command::Apply { kibo_hud, .. } => kibo_hud.into(),
+            _ => panic!("not parsed as apply"),
+        }
+    }
+
+    #[test]
+    fn a_kibo_hud_range_enables_only_its_own_mod() {
+        assert_eq!(kibo_hud(&[]), KiboHudOptions::default());
+        assert_eq!(
+            kibo_hud(&["--kibo-capture-book-range-m", "800", "--kibo-egg-hud"]),
+            KiboHudOptions {
+                capture_book: true,
+                capture_book_range_m: 800,
+                egg_hud: true,
+                ..KiboHudOptions::default()
+            }
+        );
     }
 }

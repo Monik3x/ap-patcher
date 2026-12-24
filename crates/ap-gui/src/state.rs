@@ -3,6 +3,7 @@ use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::LoadedDataPack;
 use ap_core::engine::{BuildDrift, InstallFingerprint, InstallStatus as CoreStatus, PatchOptions};
 use ap_core::health::{InstallHealthReport, OverallHealth};
+use ap_core::hotfix::KiboHudOptions;
 use ap_core::prefs::{UserPrefs, PREFS_SCHEMA};
 use ap_core::settings::{detect_game_dir, is_valid_game_dir};
 use ap_core::sources::{default_source_pack_path, TranslationSourceId};
@@ -294,6 +295,7 @@ pub struct AppState {
     pub mob_distance_enabled: bool,
     pub mob_distance_delta: u16,
     pub selected_features: BTreeSet<String>,
+    pub kibo_hud: KiboHudOptions,
     pub loaded_pack: Option<LoadedDataPack>,
     pub pack_summary: Option<DataPackSummary>,
     pub log_text: String,
@@ -447,6 +449,7 @@ impl AppState {
             mob_distance_enabled: false,
             mob_distance_delta: 0,
             selected_features: BTreeSet::new(),
+            kibo_hud: KiboHudOptions::default(),
             loaded_pack: None,
             pack_summary: None,
             log_text: String::new(),
@@ -497,6 +500,7 @@ impl AppState {
         state.mob_distance_enabled = o.mob_distance_increase.is_some();
         state.mob_distance_delta = o.mob_distance_increase.unwrap_or(0);
         state.selected_features = o.optional_features.into_iter().collect();
+        state.kibo_hud = o.kibo_hud;
 
         state.selected_source = prefs.selected_source;
         state.selected_language = if prefs
@@ -853,6 +857,17 @@ impl AppState {
             + usize::from(self.async_shaders)
             + usize::from(self.disable_taa)
             + usize::from(self.mob_distance_enabled)
+            + self.kibo_hud.active_mod_names().len()
+    }
+
+    /// Full text and the Kibo HUD mods exclude each other, so each side locks while the other is
+    /// on. If saved preferences enable both, both stay editable so either can be turned off.
+    pub fn full_text_locked(&self) -> bool {
+        self.kibo_hud.any_enabled() && !self.enable_full_text
+    }
+
+    pub fn kibo_hud_locked(&self) -> bool {
+        self.enable_full_text && !self.kibo_hud.any_enabled()
     }
 
     pub fn invalidate_pack_cache(&mut self) {
@@ -1177,6 +1192,7 @@ impl AppState {
                 None
             },
             optional_features: self.selected_features.iter().cloned().collect(),
+            kibo_hud: self.kibo_hud.clone(),
         }
     }
 }
@@ -1937,6 +1953,12 @@ mod tests {
                 disable_taa: true,
                 mob_distance_increase: Some(30),
                 optional_features: vec!["hide_hud_uid".into()],
+                kibo_hud: KiboHudOptions {
+                    capture_book: true,
+                    capture_book_range_m: 900,
+                    egg_hud: true,
+                    ..KiboHudOptions::default()
+                },
                 ..PatchOptions::default()
             },
             auto_check_updates: false,
@@ -1949,6 +1971,8 @@ mod tests {
         assert_eq!(state.selected_language, "ru");
         assert!(state.disable_taa && state.mob_distance_enabled);
         assert_eq!(state.mob_distance_delta, 30);
+        assert_eq!(state.kibo_hud, prefs.patch_options.kibo_hud);
+        assert_eq!(state.extra_mods_count(), 5);
         assert!(state.auto_sync_and_patch_on_attach);
         assert!(!state.update_check_pending());
 
@@ -1980,6 +2004,18 @@ mod tests {
         headless.disable_taa = true;
         headless.save_prefs();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn full_text_and_kibo_hud_lock_each_other_but_never_both() {
+        let mut state = AppState::new_headless(String::new(), "english-data.zip".into());
+        assert!(!state.full_text_locked() && !state.kibo_hud_locked());
+        state.kibo_hud.egg_hud = true;
+        assert!(state.full_text_locked() && !state.kibo_hud_locked());
+        state.enable_full_text = true;
+        assert!(!state.full_text_locked() && !state.kibo_hud_locked());
+        state.kibo_hud.egg_hud = false;
+        assert!(!state.full_text_locked() && state.kibo_hud_locked());
     }
 
     #[test]
