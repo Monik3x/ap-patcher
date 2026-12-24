@@ -9,6 +9,22 @@ import subprocess
 from pathlib import Path
 from zipfile import ZipFile
 
+KIBO_HUD_FILES = {
+    f"CodeRes/HybridCLR/HotfixDlls/{name}"
+    for name in ("Assembly-CSharp.dll", "ApPatcher.KiboHud.dll", "hotfix_manifest.xml", "ap-kibo-hud.json")
+}
+KIBO_HUD_APPLY_FLAGS = (
+    "--kibo-hud-range-m", "5000",
+    "--kibo-capture-book-range-m", "1500",
+    "--kibo-egg-hud-range-m", "800",
+)
+KIBO_HUD_CONFIG = {
+    "hud_range": True, "hud_range_m": 5000,
+    "capture_book": True, "capture_book_range_m": 1500,
+    "egg_hud": True, "egg_hud_range_m": 800,
+    "debug_log": False,
+}
+
 
 def sha256(path):
     with path.open("rb") as file:
@@ -150,6 +166,8 @@ def verify(args):
     work.mkdir(parents=True, exist_ok=False)
     fixture = work / "client"
     state = work / "state"
+    cache = work / "cache"
+    cache.mkdir()
     source_cli = args.cli.resolve(strict=True)
     cli = work / source_cli.name
     shutil.copy2(source_cli, cli)
@@ -180,6 +198,8 @@ def verify(args):
             target_flags.extend(["--mod", mod])
     else:
         target_flags.extend(["--no-graphics", "--no-ui-layouts"])
+    if args.kibo_hud:
+        target_flags.append("--kibo-hud")
 
     if upstream is not None:
         live, receipt_hash = stage_client_from_upstream(game, upstream, fixture)
@@ -187,8 +207,8 @@ def verify(args):
         live, receipt_hash = stage_client_clean(game, fixture, cli, zip_path, target_flags)
 
     manifest_path = fixture / "manifest.json"
-    if args.full and not manifest_path.is_file():
-        raise ValueError("Full verification mode requires manifest.json in the game directory")
+    if (args.full or args.kibo_hud) and not manifest_path.is_file():
+        raise ValueError("--full and --kibo-hud require manifest.json in the game directory")
 
     def check_manifest_sizes(phase):
         if not manifest_path.is_file():
@@ -207,13 +227,15 @@ def verify(args):
 
     original = fingerprint_tree(fixture)
     game_args = ("--game-dir", fixture, "--state-dir", state)
-    apply_args = [*game_args, "--zip", zip_path, "--user-cache-dir", work / "cache"]
+    apply_args = [*game_args, "--zip", zip_path, "--user-cache-dir", cache]
     if args.full:
         for mod in optional_mods:
             apply_args.extend(["--mod", mod])
         apply_args.extend(["--mob-distance", str(args.mob_distance), "--async-shaders"])
     else:
         apply_args.extend(["--no-graphics", "--no-ui-layouts"])
+    if args.kibo_hud:
+        apply_args.extend(KIBO_HUD_APPLY_FLAGS)
 
     report = {
         "cli_sha256": cli_hash,
@@ -221,6 +243,7 @@ def verify(args):
         "staging": "upstream" if upstream is not None else "clean",
         "upstream_receipt_sha256": receipt_hash,
         "optional_mods": optional_mods,
+        "kibo_hud": args.kibo_hud,
         "fixture_files": len(original),
         "steps": steps,
     }
@@ -242,9 +265,19 @@ def verify(args):
         check_manifest_sizes("apply")
 
         patched = fingerprint_tree(fixture)
+        deployed = fingerprint_tree(cache)
+        if args.kibo_hud:
+            if not english["kibo_hud_deployed"] or deployed.keys() != KIBO_HUD_FILES:
+                raise RuntimeError(f"Unexpected Kibo HUD files after apply: {sorted(deployed)}")
+            config = read_json(cache / "CodeRes/HybridCLR/HotfixDlls/ap-kibo-hud.json")
+            if config != KIBO_HUD_CONFIG:
+                raise RuntimeError(f"The Kibo HUD config does not match the apply flags: {config}")
+            report["kibo_hud_files"] = deployed
         run("reapply_english", "apply", *apply_args)
         if fingerprint_tree(fixture) != patched:
             raise RuntimeError("Reapplying the same data changed the patched client bytes")
+        if fingerprint_tree(cache) != deployed:
+            raise RuntimeError("Reapplying the same data changed the user cache files")
         check_manifest_sizes("reapply")
         report["reapply_byte_identical"] = True
 
@@ -269,6 +302,8 @@ def verify(args):
             current = fingerprint_tree(fixture)
             if translated["language"] != language or current == patched:
                 raise RuntimeError(f"Language switch did not change client files: {language}")
+            if args.kibo_hud and fingerprint_tree(cache) != deployed:
+                raise RuntimeError(f"Language switch changed the Kibo HUD files: {language}")
             check_manifest_sizes(f"apply_{language}")
             applied_sdk = read_sdk_rows(fixture, sdk_catalog.keys())
             for entry in contents["entries"]:
@@ -303,9 +338,14 @@ def verify(args):
             report["manifest_restore_ok"] = manifest_restore_ok
             report["restore_byte_identical"] = fingerprint_tree(fixture) == original
             report["live_files_unchanged"] = all(sha256(game / rel) == digest for rel, digest in live.items())
+            checks = ["restore_byte_identical", "live_files_unchanged", "manifest_restore_ok"]
+            if args.kibo_hud:
+                # The cache started empty, so restore must also remove the directories apply created.
+                report["kibo_hud_removed"] = not any(cache.iterdir())
+                checks.append("kibo_hud_removed")
             (work / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        if not (report["restore_byte_identical"] and report["live_files_unchanged"] and manifest_restore_ok):
-            raise RuntimeError(f"File verification failed. See {work / 'report.json'}")
+        if failed := [check for check in checks if not report[check]]:
+            raise RuntimeError(f"File verification failed ({', '.join(failed)}). See {work / 'report.json'}")
     return work / "report.json"
 
 
@@ -330,11 +370,21 @@ if __name__ == "__main__":
         default=120,
         help="Mob rendering distance increase used in --full mode (default: 120)",
     )
+    parser.add_argument(
+        "--kibo-hud",
+        action="store_true",
+        help="Also apply all three Kibo HUD mods and check their hotfix files in an isolated user cache. "
+        "Works alone or with --full, which never enables full text (the two features exclude each other). "
+        "Cannot be used with --upstream-state",
+    )
     parser.add_argument("--languages", type=Path)
     parser.add_argument("--overlay", type=Path, action="append", default=[])
     args = parser.parse_args()
     if args.overlay and args.languages is None:
         parser.error("--overlay requires --languages")
+    if args.kibo_hud and args.upstream_state:
+        # An upstream receipt lists only the files upstream patched, which may omit the camera prefab archive.
+        parser.error("--kibo-hud cannot be combined with --upstream-state")
     try:
         print(verify(args))
     except (OSError, ValueError, RuntimeError) as error:

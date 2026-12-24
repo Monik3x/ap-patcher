@@ -5,6 +5,7 @@ use ap_core::engine::{bundle_targets, BuildDrift, PatchEngine, PatchOptions};
 use ap_core::error::{PatchError, Result};
 use ap_core::hash::sha256_hex;
 use ap_core::health::{diff_manifest_sizes, HealthCheckOptions, OverallHealth};
+use ap_core::hotfix::KiboHudOptions;
 use ap_core::mmap_table::{parse_lrgb_table_header, parse_table_directory};
 use ap_core::serialized::{map_typetree_fields, FieldLookup, SerializedFile};
 use ap_core::unityfs::UnityFsBundle;
@@ -101,6 +102,12 @@ pub enum InspectCommand {
         no_ui_layouts: bool,
         #[arg(long)]
         no_graphics: bool,
+        /// Include the camera prefab archive that apply hooks for the Kibo HUD mods
+        #[arg(long)]
+        kibo_hud: bool,
+        /// Include the camera prefab archive that apply hooks for --full-text
+        #[arg(long, conflicts_with = "kibo_hud")]
+        full_text: bool,
     },
 }
 
@@ -168,7 +175,23 @@ pub fn run_inspect(cmd: InspectCommand, json: bool) -> Result<()> {
             mods,
             no_ui_layouts,
             no_graphics,
-        } => run_inspect_targets(&game_dir, &zip, &mods, no_ui_layouts, no_graphics, json),
+            kibo_hud,
+            full_text,
+        } => {
+            let opts = PatchOptions {
+                enable_ui_layouts: !no_ui_layouts,
+                enable_graphics: !no_graphics,
+                enable_full_text: full_text,
+                optional_features: mods,
+                // Every Kibo HUD mod needs the same archive, so any one of them selects it.
+                kibo_hud: KiboHudOptions {
+                    hud_range: kibo_hud,
+                    ..KiboHudOptions::default()
+                },
+                ..PatchOptions::default()
+            };
+            run_inspect_targets(&game_dir, &zip, &opts, json)
+        }
     }
 }
 
@@ -880,9 +903,7 @@ fn collect_package_manifests(
 fn run_inspect_targets(
     game_dir: &Path,
     zip_path: &Path,
-    mods: &[String],
-    no_ui_layouts: bool,
-    no_graphics: bool,
+    opts: &PatchOptions,
     json: bool,
 ) -> Result<()> {
     let pack = load_data_pack_file(zip_path, None)?;
@@ -937,19 +958,13 @@ fn run_inspect_targets(
         Ok(())
     };
 
-    let opts = PatchOptions {
-        enable_ui_layouts: !no_ui_layouts,
-        enable_graphics: !no_graphics,
-        optional_features: mods.to_vec(),
-        ..PatchOptions::default()
-    };
     for (package, asset) in bundle_targets(
         &pack.mapping,
         &pack.catalog,
         &catalog_idx,
         manifests.get("default_package").map(|m| &m.manifest),
         &vpool,
-        &opts,
+        opts,
     ) {
         add_asset(package, asset)?;
     }
@@ -1047,6 +1062,34 @@ mod tests {
             msg.contains("raw_streaming_package") && msg.contains("AP-CHECKSUM"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn test_targets_rejects_kibo_hud_with_full_text() {
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: InspectCommand,
+        }
+        let parse = |flags: &[&str]| {
+            let base = ["inspect", "targets", "--game-dir", "g", "--zip", "z"];
+            <TestCli as clap::Parser>::try_parse_from(base.iter().chain(flags)).map(|cli| match cli
+                .cmd
+            {
+                InspectCommand::Targets {
+                    kibo_hud,
+                    full_text,
+                    ..
+                } => (kibo_hud, full_text),
+                _ => panic!("not parsed as targets"),
+            })
+        };
+
+        assert_eq!(parse(&[]).unwrap(), (false, false));
+        assert_eq!(parse(&["--kibo-hud"]).unwrap(), (true, false));
+        assert_eq!(parse(&["--full-text"]).unwrap(), (false, true));
+        let err = parse(&["--kibo-hud", "--full-text"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
