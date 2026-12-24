@@ -690,6 +690,114 @@ pub(crate) fn plan_pack_slice_heal(
     }
 }
 
+/// One file owned by a committed receipt, with the target-specific parts already resolved.
+struct ReceiptFileCheck<'a> {
+    disk_path: PathBuf,
+    /// Whether `disk_path` is an acceptable regular file, or the error from its metadata lookup.
+    is_regular_file: std::io::Result<bool>,
+    irregular_detail: &'static str,
+    missing: (ReceiptFileState, Option<&'static str>),
+    originally_absent: bool,
+    original_sha256: &'a str,
+    patched_sha256: &'a str,
+    backup_name: &'a str,
+}
+
+impl ReceiptFileCheck<'_> {
+    fn backup_ok(
+        &self,
+        tx: &TransactionManager,
+        backup_digests: &mut HashMap<String, Option<String>>,
+    ) -> bool {
+        self.originally_absent
+            || backup_digests
+                .entry(self.backup_name.to_string())
+                .or_insert_with(|| {
+                    tx.resolve_backup_path(self.backup_name)
+                        .ok()
+                        .and_then(|bak_path| file_size_and_sha256(&bak_path).ok())
+                        .map(|(_, sha)| sha)
+                })
+                .as_deref()
+                == Some(self.original_sha256)
+    }
+
+    /// Only `patched_sha256` is healthy here. A committed receipt has no transaction in flight, so
+    /// contents matching `pre_tx_sha256` count as an external modification.
+    fn classify(&self) -> (ReceiptFileState, Option<String>) {
+        match &self.is_regular_file {
+            Ok(true) => match file_size_and_sha256(&self.disk_path) {
+                Ok((_, sha)) if sha == self.patched_sha256 => {
+                    (ReceiptFileState::MatchesPatched, None)
+                }
+                Ok((_, sha)) if !self.originally_absent && sha == self.original_sha256 => {
+                    (ReceiptFileState::MatchesOriginal, None)
+                }
+                Ok((_, sha)) => (
+                    ReceiptFileState::ModifiedExternally,
+                    Some(format!(
+                        "on-disk SHA-256 {} differs from receipt",
+                        &sha[..12]
+                    )),
+                ),
+                Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+            },
+            Ok(false) => (
+                ReceiptFileState::Unreadable,
+                Some(self.irregular_detail.into()),
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let (state, detail) = self.missing;
+                (state, detail.map(Into::into))
+            }
+            Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+        }
+    }
+}
+
+impl ReceiptHealthReport {
+    /// Count one checked file, and list it as an issue unless it is patched with a good backup.
+    fn record_file(
+        &mut self,
+        relative_path: String,
+        role: &str,
+        check: &ReceiptFileCheck<'_>,
+        backup_ok: bool,
+    ) {
+        self.total_files += 1;
+        if !backup_ok {
+            self.backup_errors += 1;
+        }
+
+        let (state, detail) = check.classify();
+        match state {
+            ReceiptFileState::MatchesPatched => self.matched_patched += 1,
+            ReceiptFileState::MatchesOriginal => self.matched_original += 1,
+            ReceiptFileState::MissingCacheFile => self.missing_cache_files += 1,
+            ReceiptFileState::MissingShippedFile => self.missing_shipped_files += 1,
+            ReceiptFileState::ModifiedExternally => self.modified_externally += 1,
+            ReceiptFileState::Unreadable => {}
+        }
+
+        if state != ReceiptFileState::MatchesPatched || !backup_ok {
+            self.issues.push(ReceiptFileHealth {
+                relative_path,
+                role: role.into(),
+                state,
+                backup_ok,
+                detail: if backup_ok {
+                    detail
+                } else {
+                    Some(format!(
+                        "backup snapshot '{}' is missing or failed SHA-256 verification",
+                        check.backup_name
+                    ))
+                },
+            });
+        }
+    }
+}
+
 fn verify_receipt_health(
     game_root: &Path,
     state_dir: &Path,
@@ -697,105 +805,52 @@ fn verify_receipt_health(
 ) -> ReceiptHealthReport {
     let tx = TransactionManager::new(game_root, state_dir);
     let mut backup_digests: HashMap<String, Option<String>> = HashMap::new();
-
-    let mut matched_patched = 0usize;
-    let mut matched_original = 0usize;
-    let mut missing_cache_files = 0usize;
-    let mut missing_shipped_files = 0usize;
-    let mut modified_externally = 0usize;
-    let mut backup_errors = 0usize;
-    let mut issues = Vec::new();
+    let mut report = ReceiptHealthReport {
+        source: receipt.source.clone().unwrap_or_else(|| "lani27".into()),
+        language: receipt.language.clone(),
+        data_revision: receipt.data_revision.clone(),
+        total_files: 0,
+        matched_patched: 0,
+        matched_original: 0,
+        missing_cache_files: 0,
+        missing_shipped_files: 0,
+        modified_externally: 0,
+        backup_errors: 0,
+        issues: Vec::new(),
+    };
 
     for rec in &receipt.files {
-        let backup_ok = if rec.originally_absent {
-            true
-        } else {
-            backup_digests
-                .entry(rec.backup_name.clone())
-                .or_insert_with(|| {
-                    tx.resolve_backup_path(&rec.backup_name)
-                        .ok()
-                        .and_then(|bak_path| file_size_and_sha256(&bak_path).ok())
-                        .map(|(_, sha)| sha)
-                })
-                .as_deref()
-                == Some(rec.original_sha256.as_str())
-        };
-        if !backup_ok {
-            backup_errors += 1;
-        }
-
-        let full = game_root.join(&rec.relative_path);
-        let (state, detail) = match fs::metadata(&full) {
-            Ok(meta) if meta.is_file() => match file_size_and_sha256(&full) {
-                Ok((_, sha)) => {
-                    if sha == rec.patched_sha256 {
-                        matched_patched += 1;
-                        (ReceiptFileState::MatchesPatched, None)
-                    } else if !rec.originally_absent && sha == rec.original_sha256 {
-                        matched_original += 1;
-                        (ReceiptFileState::MatchesOriginal, None)
-                    } else {
-                        modified_externally += 1;
-                        (
-                            ReceiptFileState::ModifiedExternally,
-                            Some(format!(
-                                "on-disk SHA-256 {} differs from receipt",
-                                &sha[..12]
-                            )),
-                        )
-                    }
-                }
-                Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+        let disk_path = game_root.join(&rec.relative_path);
+        let check = ReceiptFileCheck {
+            is_regular_file: fs::metadata(&disk_path).map(|meta| meta.is_file()),
+            disk_path,
+            irregular_detail: "target path is not a regular file",
+            missing: if rec.relative_path.starts_with("AzurPromiliaJP_Data/.res/") {
+                (
+                    ReceiptFileState::MissingCacheFile,
+                    Some("cache file removed (typical after a game update)"),
+                )
+            } else if rec.originally_absent {
+                (ReceiptFileState::MatchesOriginal, None)
+            } else {
+                (
+                    ReceiptFileState::MissingShippedFile,
+                    Some("shipped file missing on disk"),
+                )
             },
-            Ok(_) => (
-                ReceiptFileState::Unreadable,
-                Some("target path is not a regular file".into()),
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if rec.relative_path.starts_with("AzurPromiliaJP_Data/.res/") {
-                    missing_cache_files += 1;
-                    (
-                        ReceiptFileState::MissingCacheFile,
-                        Some("cache file removed (typical after a game update)".into()),
-                    )
-                } else if rec.originally_absent {
-                    matched_original += 1;
-                    (ReceiptFileState::MatchesOriginal, None)
-                } else {
-                    missing_shipped_files += 1;
-                    (
-                        ReceiptFileState::MissingShippedFile,
-                        Some("shipped file missing on disk".into()),
-                    )
-                }
-            }
-            Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+            originally_absent: rec.originally_absent,
+            original_sha256: &rec.original_sha256,
+            patched_sha256: &rec.patched_sha256,
+            backup_name: &rec.backup_name,
         };
-
-        if state != ReceiptFileState::MatchesPatched || !backup_ok {
-            issues.push(ReceiptFileHealth {
-                relative_path: rec.relative_path.clone(),
-                role: rec.role.clone(),
-                state,
-                backup_ok,
-                detail: if !backup_ok {
-                    Some(format!(
-                        "backup snapshot '{}' is missing or failed SHA-256 verification",
-                        rec.backup_name
-                    ))
-                } else {
-                    detail
-                },
-            });
-        }
+        let backup_ok = check.backup_ok(&tx, &mut backup_digests);
+        report.record_file(rec.relative_path.clone(), &rec.role, &check, backup_ok);
     }
 
-    let mut total_files = receipt.files.len();
     if let Some(hotfix) = &receipt.hotfix_backup {
         if let Err(e) = crate::hotfix::check_backup(hotfix) {
-            total_files += hotfix.files.len().max(1);
-            issues.push(ReceiptFileHealth {
+            report.total_files += hotfix.files.len().max(1);
+            report.issues.push(ReceiptFileHealth {
                 relative_path: "CodeRes/HybridCLR/HotfixDlls".into(),
                 role: "kibo_hud_hotfix".into(),
                 state: ReceiptFileState::Unreadable,
@@ -803,106 +858,41 @@ fn verify_receipt_health(
                 detail: Some(e.to_string()),
             });
         } else {
-            total_files += hotfix.files.len();
             for rec in &hotfix.files {
-                let backup_ok = if rec.originally_absent {
-                    true
-                } else {
-                    backup_digests
-                        .entry(rec.backup_name.clone())
-                        .or_insert_with(|| {
-                            tx.resolve_backup_path(&rec.backup_name)
-                                .ok()
-                                .and_then(|bak_path| file_size_and_sha256(&bak_path).ok())
-                                .map(|(_, sha)| sha)
-                        })
-                        .as_deref()
-                        == Some(rec.original_sha256.as_str())
+                let disk_path = hotfix.hotfix_dir.join(&rec.name);
+                let check = ReceiptFileCheck {
+                    is_regular_file: fs::symlink_metadata(&disk_path)
+                        .map(|meta| !is_symlink_or_reparse_point(&meta) && meta.is_file()),
+                    disk_path,
+                    irregular_detail: "hotfix target is a link or not a regular file",
+                    missing: if rec.originally_absent {
+                        (
+                            ReceiptFileState::MatchesOriginal,
+                            Some("deployed hotfix file is missing on disk"),
+                        )
+                    } else {
+                        (
+                            ReceiptFileState::MissingShippedFile,
+                            Some("hotfix file missing on disk"),
+                        )
+                    },
+                    originally_absent: rec.originally_absent,
+                    original_sha256: &rec.original_sha256,
+                    patched_sha256: &rec.patched_sha256,
+                    backup_name: &rec.backup_name,
                 };
-                if !backup_ok {
-                    backup_errors += 1;
-                }
-
-                let full = hotfix.hotfix_dir.join(&rec.name);
-                let (state, detail) = match fs::symlink_metadata(&full) {
-                    Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_file() => {
-                        match file_size_and_sha256(&full) {
-                            Ok((_, sha)) => {
-                                if sha == rec.patched_sha256 {
-                                    matched_patched += 1;
-                                    (ReceiptFileState::MatchesPatched, None)
-                                } else if !rec.originally_absent && sha == rec.original_sha256 {
-                                    matched_original += 1;
-                                    (ReceiptFileState::MatchesOriginal, None)
-                                } else {
-                                    modified_externally += 1;
-                                    (
-                                        ReceiptFileState::ModifiedExternally,
-                                        Some(format!(
-                                            "on-disk SHA-256 {} differs from receipt",
-                                            &sha[..12]
-                                        )),
-                                    )
-                                }
-                            }
-                            Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
-                        }
-                    }
-                    Ok(_) => (
-                        ReceiptFileState::Unreadable,
-                        Some("hotfix target is a link or not a regular file".into()),
-                    ),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        if rec.originally_absent {
-                            matched_original += 1;
-                            (
-                                ReceiptFileState::MatchesOriginal,
-                                Some("deployed hotfix file is missing on disk".into()),
-                            )
-                        } else {
-                            missing_shipped_files += 1;
-                            (
-                                ReceiptFileState::MissingShippedFile,
-                                Some("hotfix file missing on disk".into()),
-                            )
-                        }
-                    }
-                    Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
-                };
-
-                if state != ReceiptFileState::MatchesPatched || !backup_ok {
-                    issues.push(ReceiptFileHealth {
-                        relative_path: format!("CodeRes/HybridCLR/HotfixDlls/{}", rec.name),
-                        role: "kibo_hud_hotfix".into(),
-                        state,
-                        backup_ok,
-                        detail: if !backup_ok {
-                            Some(format!(
-                                "backup snapshot '{}' is missing or failed SHA-256 verification",
-                                rec.backup_name
-                            ))
-                        } else {
-                            detail
-                        },
-                    });
-                }
+                let backup_ok = check.backup_ok(&tx, &mut backup_digests);
+                report.record_file(
+                    format!("CodeRes/HybridCLR/HotfixDlls/{}", rec.name),
+                    "kibo_hud_hotfix",
+                    &check,
+                    backup_ok,
+                );
             }
         }
     }
 
-    ReceiptHealthReport {
-        source: receipt.source.clone().unwrap_or_else(|| "lani27".into()),
-        language: receipt.language.clone(),
-        data_revision: receipt.data_revision.clone(),
-        total_files,
-        matched_patched,
-        matched_original,
-        missing_cache_files,
-        missing_shipped_files,
-        modified_externally,
-        backup_errors,
-        issues,
-    }
+    report
 }
 
 fn index_r_files_in_dir(dir: &Path) -> HashMap<String, PathBuf> {
