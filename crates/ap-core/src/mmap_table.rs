@@ -68,71 +68,94 @@ pub struct LrgbTableHeader {
     pub column_labels: Vec<String>,
 }
 
-/// Parse the header and optional `0x16`-tagged column type/label sections of any `LRGB1001` table.
-pub fn parse_lrgb_table_header(buf: &[u8], off: usize) -> Result<LrgbTableHeader> {
+/// Bounds-checked `LRGB1001` header: every offset up to `keys_hdr + 8` lies within `table_end`,
+/// and `table_end` lies within the buffer.
+struct RawLrgbHeader {
+    table_size: usize,
+    table_end: usize,
+    col_count: u32,
+    total_rows: u32,
+    row_count: usize,
+    section_sizes: [usize; 4],
+    row_data_bytes: usize,
+    sec2_off: usize,
+    sec3_off: usize,
+    keys_hdr: usize,
+    key_stride: u32,
+    keys_bytes: usize,
+}
+
+/// Parse and validate the `LRGB1001` header at `off`; `label` names the table in errors.
+fn parse_raw_lrgb_header(
+    buf: &[u8],
+    off: usize,
+    label: std::fmt::Arguments<'_>,
+) -> Result<RawLrgbHeader> {
+    let overflow = || PatchError::Format(format!("{label} header offset overflow"));
+    let add = |a: usize, b: usize| a.checked_add(b).ok_or_else(overflow);
+
     let table_size = read_u32_le(buf, off)? as usize;
-    let table_end = off
-        .checked_add(4)
-        .and_then(|v| v.checked_add(table_size))
-        .ok_or_else(|| PatchError::Format("LRGB table size overflow".into()))?;
-    if table_end > buf.len() || off + 0x28 > table_end {
-        return Err(PatchError::Format(format!(
-            "LRGB table at 0x{off:x} out of bounds"
-        )));
+    let table_end = add(add(off, 4)?, table_size)?;
+    let sections_off = add(off, 0x28)?;
+    if table_end > buf.len() || sections_off > table_end {
+        return Err(PatchError::Format(format!("{label} out of bounds")));
     }
     if &buf[off + 4..off + 12] != LRGB_MAGIC {
         return Err(PatchError::Format(format!(
-            "table at 0x{off:x} missing LRGB1001 magic"
+            "{label} missing LRGB1001 magic"
         )));
     }
     let col_count = read_u32_be(buf, off + 0x0c)?;
     let total_rows = read_u32_be(buf, off + 0x10)?;
     if total_rows < 3 {
         return Err(PatchError::Format(format!(
-            "invalid total_rows {total_rows} in LRGB table at 0x{off:x}"
+            "{label} has invalid total_rows {total_rows}"
         )));
     }
-    let row_count = (total_rows - 3) as usize;
     let s0 = read_u32_be(buf, off + 0x14)? as usize;
     let s1 = read_u32_be(buf, off + 0x18)? as usize;
     let s2 = read_u32_be(buf, off + 0x1c)? as usize;
     let s3 = read_u32_be(buf, off + 0x20)? as usize;
     let row_data_bytes = read_u32_le(buf, off + 0x24)? as usize;
 
-    let sec2_off = off
-        .checked_add(0x28)
-        .and_then(|v| v.checked_add(s0))
-        .and_then(|v| v.checked_add(s1))
-        .ok_or_else(|| PatchError::Format("LRGB section offset overflow".into()))?;
-    let sec3_off = sec2_off
-        .checked_add(s2)
-        .ok_or_else(|| PatchError::Format("LRGB section offset overflow".into()))?;
-    let keys_hdr = sec3_off
-        .checked_add(s3)
-        .ok_or_else(|| PatchError::Format("LRGB section offset overflow".into()))?;
-    if keys_hdr + 8 > table_end {
-        return Err(PatchError::Format(format!(
-            "LRGB table at 0x{off:x} header out of bounds"
-        )));
+    let sec2_off = add(add(sections_off, s0)?, s1)?;
+    let sec3_off = add(sec2_off, s2)?;
+    let keys_hdr = add(sec3_off, s3)?;
+    if add(keys_hdr, 8)? > table_end {
+        return Err(PatchError::Format(format!("{label} header out of bounds")));
     }
 
-    let column_types = read_lrgb_string_section(&buf[sec2_off..sec3_off]).unwrap_or_default();
-    let column_labels = read_lrgb_string_section(&buf[sec3_off..keys_hdr]).unwrap_or_default();
-    let key_stride = read_u32_le(buf, keys_hdr)?;
-    let keys_bytes = read_u32_le(buf, keys_hdr + 4)? as usize;
-
-    Ok(LrgbTableHeader {
-        offset: off,
+    Ok(RawLrgbHeader {
         table_size,
+        table_end,
         col_count,
         total_rows,
-        row_count,
+        row_count: (total_rows - 3) as usize,
         section_sizes: [s0, s1, s2, s3],
         row_data_bytes,
-        key_stride,
-        keys_bytes,
-        column_types,
-        column_labels,
+        sec2_off,
+        sec3_off,
+        keys_hdr,
+        key_stride: read_u32_le(buf, keys_hdr)?,
+        keys_bytes: read_u32_le(buf, keys_hdr + 4)? as usize,
+    })
+}
+
+/// Parse the header and optional `0x16`-tagged column type/label sections of any `LRGB1001` table.
+pub fn parse_lrgb_table_header(buf: &[u8], off: usize) -> Result<LrgbTableHeader> {
+    let h = parse_raw_lrgb_header(buf, off, format_args!("LRGB table at 0x{off:x}"))?;
+    Ok(LrgbTableHeader {
+        offset: off,
+        table_size: h.table_size,
+        col_count: h.col_count,
+        total_rows: h.total_rows,
+        row_count: h.row_count,
+        section_sizes: h.section_sizes,
+        row_data_bytes: h.row_data_bytes,
+        key_stride: h.key_stride,
+        keys_bytes: h.keys_bytes,
+        column_types: read_lrgb_string_section(&buf[h.sec2_off..h.sec3_off]).unwrap_or_default(),
+        column_labels: read_lrgb_string_section(&buf[h.sec3_off..h.keys_hdr]).unwrap_or_default(),
     })
 }
 
@@ -222,46 +245,27 @@ pub fn parse_table_directory(buf: &[u8]) -> Result<TableDirectory> {
 
 /// Parse all rows from a 2-column `LRGB1001-qI` localization table at `off`.
 pub fn parse_lrgb_2col_table(buf: &[u8], table_name: &str, off: usize) -> Result<Vec<Lrgb2ColRow>> {
-    let table_size = read_u32_le(buf, off)? as usize;
-    let table_end = off + 4 + table_size;
-    if table_end > buf.len() || off + 0x28 > table_end {
-        return Err(PatchError::Format(format!(
-            "LRGB table '{table_name}' out of bounds"
-        )));
-    }
-    if &buf[off + 4..off + 12] != LRGB_MAGIC {
-        return Err(PatchError::Format(format!(
-            "table '{table_name}' missing LRGB1001 magic"
-        )));
-    }
-    let col_count = read_u32_be(buf, off + 0x0c)?;
+    let RawLrgbHeader {
+        table_end,
+        col_count,
+        row_count,
+        row_data_bytes,
+        keys_hdr,
+        key_stride: stride,
+        keys_bytes,
+        ..
+    } = parse_raw_lrgb_header(buf, off, format_args!("LRGB table '{table_name}'"))?;
     if col_count != 2 {
         return Err(PatchError::Format(format!(
             "expected 2 columns in localization table '{table_name}', got {col_count}"
         )));
     }
-    let total_rows = read_u32_be(buf, off + 0x10)?;
-    if total_rows < 3 {
-        return Err(PatchError::Format(format!(
-            "invalid total_rows {total_rows} in '{table_name}'"
-        )));
-    }
-    let row_count = (total_rows - 3) as usize;
-    let s0 = read_u32_be(buf, off + 0x14)? as usize;
-    let s1 = read_u32_be(buf, off + 0x18)? as usize;
-    let s2 = read_u32_be(buf, off + 0x1c)? as usize;
-    let s3 = read_u32_be(buf, off + 0x20)? as usize;
-    let row_data_bytes = read_u32_le(buf, off + 0x24)? as usize;
-
     if row_data_bytes != row_count * 12 {
         return Err(PatchError::Format(format!(
             "table '{table_name}' row_data_bytes {row_data_bytes} != {row_count} * 12"
         )));
     }
 
-    let keys_hdr = off + 0x28 + s0 + s1 + s2 + s3;
-    let stride = read_u32_le(buf, keys_hdr)?;
-    let keys_bytes = read_u32_le(buf, keys_hdr + 4)? as usize;
     let expected_stride = if row_count > 0 { 12 } else { 0 };
     if stride != expected_stride || keys_bytes != row_count * 8 {
         return Err(PatchError::Format(format!(
@@ -314,7 +318,8 @@ pub fn parse_lrgb_2col_table(buf: &[u8], table_name: &str, off: usize) -> Result
 /// groups all `(table_name, row_id_decimal)` references by `vstring_id` across every `"jp"` table,
 /// computes `gameplay_context_key(jp_text, &refs)`, looks up `("gameplay", key, source_sha256)`,
 /// interns the translation once in `pool`, updates all referencing rows, and verifies readback.
-pub fn patch_gameplay_tables(
+#[cfg(test)]
+fn patch_gameplay_tables(
     table_data: &mut [u8],
     pool: &mut VStringPool,
     catalog: &CatalogIndex,
@@ -506,35 +511,20 @@ fn try_read_mob_table_at(
     pool: &VStringPool,
     off: usize,
 ) -> Result<Vec<MobDistanceProfile>> {
-    let table_size = read_u32_le(buf, off)? as usize;
-    let table_end = off + 4 + table_size;
-    if table_end > buf.len() || off + 0x28 > table_end || &buf[off + 4..off + 12] != LRGB_MAGIC {
-        return Err(PatchError::Format("not an LRGB1001 table".into()));
-    }
-    let col_count = read_u32_be(buf, off + 0x0c)?;
+    let RawLrgbHeader {
+        table_end,
+        col_count,
+        row_count,
+        row_data_bytes,
+        sec2_off,
+        sec3_off,
+        keys_hdr,
+        key_stride: stride,
+        keys_bytes,
+        ..
+    } = parse_raw_lrgb_header(buf, off, format_args!("mob table at 0x{off:x}"))?;
     if col_count != 3 {
         return Err(PatchError::Format("not a 3-col table".into()));
-    }
-    let total_rows = read_u32_be(buf, off + 0x10)?;
-    if total_rows < 3 {
-        return Err(PatchError::Format("invalid row count".into()));
-    }
-    let row_count = (total_rows - 3) as usize;
-    let s0 = read_u32_be(buf, off + 0x14)? as usize;
-    let s1 = read_u32_be(buf, off + 0x18)? as usize;
-    let s2 = read_u32_be(buf, off + 0x1c)? as usize;
-    let s3 = read_u32_be(buf, off + 0x20)? as usize;
-    let row_data_bytes = read_u32_le(buf, off + 0x24)? as usize;
-
-    let sec2_off = off + 0x28 + s0 + s1;
-    let sec3_off = sec2_off
-        .checked_add(s2)
-        .ok_or_else(|| PatchError::Format("mob table header overflow".into()))?;
-    let keys_hdr = sec3_off
-        .checked_add(s3)
-        .ok_or_else(|| PatchError::Format("mob table header overflow".into()))?;
-    if keys_hdr + 8 > table_end {
-        return Err(PatchError::Format("mob table header out of bounds".into()));
     }
     let types = read_lrgb_string_section(&buf[sec2_off..sec3_off])?;
     let labels = read_lrgb_string_section(&buf[sec3_off..keys_hdr])?;
@@ -542,8 +532,6 @@ fn try_read_mob_table_at(
         return Err(PatchError::Format("mob table schema mismatch".into()));
     }
 
-    let stride = read_u32_le(buf, keys_hdr)?;
-    let keys_bytes = read_u32_le(buf, keys_hdr + 4)? as usize;
     if stride != 12 || keys_bytes != row_count * 4 || row_data_bytes != row_count * 12 {
         return Err(PatchError::Format("mob table index mismatch".into()));
     }
@@ -919,6 +907,35 @@ mod tests {
             vec!["title", "type", "value"]
         );
         assert!(read_lrgb_string_section(b"\x16\x06short").is_err());
+    }
+
+    #[test]
+    fn test_lrgb_2col_rejects_section_lengths_past_table_end() {
+        let table = build_lrgb_2col_table(&[(1001, 2)]);
+        assert_eq!(parse_lrgb_2col_table(&table, "t", 0).unwrap().len(), 1);
+
+        // Trailing bytes stand in for the next table, so a read past `table_end` stays in the buffer.
+        let mut buf = table.clone();
+        buf.extend_from_slice(&[0u8; 256]);
+        let just_past_end = (table.len() - 0x28) as u32;
+        for section in 0..4 {
+            for len in [just_past_end, u32::MAX] {
+                let mut crafted = buf.clone();
+                let field = 0x14 + section * 4;
+                crafted[field..field + 4].copy_from_slice(&len.to_be_bytes());
+                let err = parse_lrgb_2col_table(&crafted, "t", 0)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("header out of bounds") || err.contains("header offset overflow"),
+                    "s{section}={len}: {err}"
+                );
+            }
+        }
+
+        let mut crafted = buf;
+        crafted[0x14..0x24].fill(0xff);
+        assert!(parse_lrgb_2col_table(&crafted, "t", 0).is_err());
     }
 
     #[test]

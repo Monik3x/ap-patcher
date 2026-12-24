@@ -342,7 +342,7 @@ fn unityfs_block_shorter_than_declared_is_rejected_before_rebuild() {
         Ok(b) => b,
     };
     let mut dirty = parsed;
-    dirty.mark_dirty();
+    dirty.dirty = true;
     let rebuilt = no_panic(|| dirty.rebuild_to_fit(None).map(|v| v.len()));
     panic!("parse accepted a 10-byte block declared as 100 bytes; rebuild gave {rebuilt:?}");
 }

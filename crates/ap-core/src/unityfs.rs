@@ -438,10 +438,6 @@ impl UnityFsBundle {
         }
     }
 
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
     /// Parse a UnityFS v6/v7/v8 bundle, preserving original bytes so untouched bundles stay byte-identical.
     pub fn parse(data: &[u8], aes128_key: Option<&[u8; 16]>) -> Result<Self> {
         let mut r = BeReader::new(data);

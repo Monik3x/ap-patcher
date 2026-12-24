@@ -350,10 +350,6 @@ impl VStringPool {
         self.strings.is_empty()
     }
 
-    pub fn appended_count(&self) -> usize {
-        self.appended.len()
-    }
-
     /// Serialize using the append-and-redirect layout (preserving untouched bytes verbatim):
     /// - If nothing was appended, returns `raw_base` byte-for-byte unchanged.
     /// - Otherwise, starts from `raw_base`, appends new UTF-8 string records, redirects only affected
