@@ -36,6 +36,8 @@ Prebuilt Windows binaries (`ap-patch-gui.exe` and `ap-patch.exe`) are attached t
 
 Requires a recent stable Rust toolchain on Windows. Always use `--release` when patching real multi-GB game archives; debug builds are much slower.
 
+Building `ap-core` also needs the Windows .NET Framework 4 C# compiler for the embedded HybridCLR assemblies. The build finds it at `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`; set `AP_CSC` to use another `csc.exe` that has `mscorlib.dll` next to it.
+
 ```powershell
 cargo build --release --workspace --locked
 ```
