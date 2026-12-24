@@ -38,6 +38,21 @@ pub struct ReceiptBuildIdentity {
     pub patched_slices: Vec<PatchedBundleSlice>,
 }
 
+/// Descriptive `InstallReceipt` fields supplied when a transaction is finalized; file records and
+/// prior settings come from the `PreparedTransaction`.
+#[derive(Debug, Clone, Default)]
+pub struct ReceiptMetadata<'a> {
+    pub language: &'a str,
+    pub source: Option<&'a str>,
+    pub data_revision: &'a str,
+    pub catalog_sha256: &'a str,
+    pub mapping_sha256: &'a str,
+    pub build_identity: ReceiptBuildIdentity,
+    pub mods: Vec<String>,
+    pub mob_distance_increase: Option<u16>,
+    pub async_shaders: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilePatchRecord {
     /// Path relative to the game root directory (forward slashes).
@@ -352,6 +367,41 @@ impl TransactionManager {
         self.checked_originals_dir()
     }
 
+    /// Snapshot `original_bytes` as `originals/<sha256>.bak` and return `(backup_name, sha256)`.
+    ///
+    /// An existing snapshot is never trusted by filename alone: a missing or corrupt one is
+    /// rewritten and verified by readback.
+    pub(crate) fn store_verified_backup(&self, original_bytes: &[u8]) -> Result<(String, String)> {
+        let sha = sha256_hex(original_bytes);
+        let backup_name = format!("{sha}.bak");
+        if self.read_verified_backup(&backup_name, &sha).is_err() {
+            write_atomic(&self.resolve_backup_path(&backup_name)?, original_bytes)?;
+            self.read_verified_backup(&backup_name, &sha)?;
+        }
+        Ok((backup_name, sha))
+    }
+
+    /// Read a snapshot contained in `originals/`, failing unless its bytes hash to
+    /// `expected_sha256`.
+    pub(crate) fn read_verified_backup(
+        &self,
+        backup_name: &str,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        let bytes = fs::read(self.resolve_backup_path(backup_name)?).map_err(|e| {
+            PatchError::Recovery(format!("cannot read backup snapshot '{backup_name}': {e}"))
+        })?;
+        let actual = sha256_hex(&bytes);
+        if actual != expected_sha256 {
+            return Err(PatchError::ChecksumMismatch {
+                target: format!("backup snapshot {backup_name}"),
+                expected: expected_sha256.to_string(),
+                actual,
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Read the verified original baseline bytes for `relative_path`, returning `Ok(None)` if the
     /// file was originally absent on disk.
     pub fn read_original_baseline_opt(&self, relative_path: &str) -> Result<Option<Vec<u8>>> {
@@ -381,22 +431,9 @@ impl TransactionManager {
                         "file '{norm}' changed outside patcher since last apply; restore or repair before re-applying"
                     )));
                 }
-                let backup_path = self.resolve_backup_path(&rec.backup_name)?;
-                let orig = fs::read(&backup_path).map_err(|_| {
-                    PatchError::Recovery(format!(
-                        "missing saved original snapshot '{}' for '{norm}'",
-                        rec.backup_name
-                    ))
-                })?;
-                let orig_sha = sha256_hex(&orig);
-                if orig_sha != rec.original_sha256 {
-                    return Err(PatchError::ChecksumMismatch {
-                        target: format!("backup snapshot {}", rec.backup_name),
-                        expected: rec.original_sha256.clone(),
-                        actual: orig_sha,
-                    });
-                }
-                return Ok(Some(orig));
+                return self
+                    .read_verified_backup(&rec.backup_name, &rec.original_sha256)
+                    .map(Some);
             }
         }
         if !target_path.is_file() {
@@ -505,15 +542,7 @@ impl TransactionManager {
                             "file '{norm}' modified externally; refusing to overwrite baseline"
                         )));
                     }
-                    let bak = self.resolve_backup_path(&prev_rec.backup_name)?;
-                    let bak_sha = sha256_hex(&fs::read(&bak)?);
-                    if bak_sha != prev_rec.original_sha256 {
-                        return Err(PatchError::ChecksumMismatch {
-                            target: format!("backup snapshot {}", prev_rec.backup_name),
-                            expected: prev_rec.original_sha256.clone(),
-                            actual: bak_sha,
-                        });
-                    }
+                    self.read_verified_backup(&prev_rec.backup_name, &prev_rec.original_sha256)?;
                     records.push(FilePatchRecord {
                         relative_path: norm,
                         role: item.role.clone(),
@@ -545,26 +574,7 @@ impl TransactionManager {
                         target_path.display()
                     ))
                 })?;
-                let orig_sha = sha256_hex(&orig_bytes);
-                let backup_name = format!("{orig_sha}.bak");
-                let backup_path = self.resolve_backup_path(&backup_name)?;
-                // NEVER trust an existing `<orig_sha>.bak` by filename alone: verify its bytes
-                // against `orig_sha`, and rewrite + readback-verify if missing or corrupted!
-                let backup_valid = backup_path.is_file()
-                    && fs::read(&backup_path)
-                        .map(|b| sha256_hex(&b) == orig_sha)
-                        .unwrap_or(false);
-                if !backup_valid {
-                    write_atomic(&backup_path, &orig_bytes)?;
-                    let verified_sha = sha256_hex(&fs::read(&backup_path)?);
-                    if verified_sha != orig_sha {
-                        return Err(PatchError::ChecksumMismatch {
-                            target: format!("backup snapshot {backup_name}"),
-                            expected: orig_sha,
-                            actual: verified_sha,
-                        });
-                    }
-                }
+                let (backup_name, orig_sha) = self.store_verified_backup(&orig_bytes)?;
                 records.push(FilePatchRecord {
                     relative_path: norm,
                     role: item.role.clone(),
@@ -668,92 +678,27 @@ impl TransactionManager {
 
     /// Phase 3 (under an active `StateLock`): publish `InstallReceipt` and remove the WAL journal
     /// ONLY AFTER game files and settings mutations have all succeeded.
-    #[allow(clippy::too_many_arguments)]
     pub fn finalize_transaction_locked(
-        &self,
-        lock: &StateLock,
-        prep: PreparedTransaction,
-        language: &str,
-        data_revision: &str,
-        catalog_sha256: &str,
-        mapping_sha256: &str,
-        mods: Vec<String>,
-        mob_distance_increase: Option<u16>,
-        async_shaders: bool,
-    ) -> Result<InstallReceipt> {
-        self.finalize_transaction_with_source_locked(
-            lock,
-            prep,
-            language,
-            None,
-            data_revision,
-            catalog_sha256,
-            mapping_sha256,
-            mods,
-            mob_distance_increase,
-            async_shaders,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn finalize_transaction_with_source_locked(
-        &self,
-        lock: &StateLock,
-        prep: PreparedTransaction,
-        language: &str,
-        source: Option<&str>,
-        data_revision: &str,
-        catalog_sha256: &str,
-        mapping_sha256: &str,
-        mods: Vec<String>,
-        mob_distance_increase: Option<u16>,
-        async_shaders: bool,
-    ) -> Result<InstallReceipt> {
-        self.finalize_transaction_with_identity_locked(
-            lock,
-            prep,
-            language,
-            source,
-            data_revision,
-            catalog_sha256,
-            mapping_sha256,
-            ReceiptBuildIdentity::default(),
-            mods,
-            mob_distance_increase,
-            async_shaders,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn finalize_transaction_with_identity_locked(
         &self,
         _lock: &StateLock,
         prep: PreparedTransaction,
-        language: &str,
-        source: Option<&str>,
-        data_revision: &str,
-        catalog_sha256: &str,
-        mapping_sha256: &str,
-        build_identity: ReceiptBuildIdentity,
-        mods: Vec<String>,
-        mob_distance_increase: Option<u16>,
-        async_shaders: bool,
+        meta: ReceiptMetadata<'_>,
     ) -> Result<InstallReceipt> {
         let receipt = InstallReceipt {
             schema: 1,
             created_at: Utc::now().to_rfc3339(),
-            language: language.to_string(),
-            source: source.map(str::to_string),
-            data_revision: data_revision.to_string(),
-            catalog_sha256: catalog_sha256.to_string(),
-            mapping_sha256: mapping_sha256.to_string(),
-            assembly_sha256: build_identity.assembly_sha256,
-            package_versions: build_identity.package_versions,
-            patched_slices: build_identity.patched_slices,
-            mods,
-            mob_distance_increase,
+            language: meta.language.to_string(),
+            source: meta.source.map(str::to_string),
+            data_revision: meta.data_revision.to_string(),
+            catalog_sha256: meta.catalog_sha256.to_string(),
+            mapping_sha256: meta.mapping_sha256.to_string(),
+            assembly_sha256: meta.build_identity.assembly_sha256,
+            package_versions: meta.build_identity.package_versions,
+            patched_slices: meta.build_identity.patched_slices,
+            mods: meta.mods,
+            mob_distance_increase: meta.mob_distance_increase,
             prev_async_shaders: prep.true_prev_async,
-            async_shaders,
+            async_shaders: meta.async_shaders,
             taa_backup: prep.taa_backup,
             files: prep.records,
         };
@@ -792,13 +737,17 @@ impl TransactionManager {
         self.finalize_transaction_locked(
             &lock,
             prep,
-            language,
-            data_revision,
-            catalog_sha256,
-            mapping_sha256,
-            mods,
-            mob_distance_increase,
-            async_shaders,
+            ReceiptMetadata {
+                language,
+                source: None,
+                data_revision,
+                catalog_sha256,
+                mapping_sha256,
+                build_identity: ReceiptBuildIdentity::default(),
+                mods,
+                mob_distance_increase,
+                async_shaders,
+            },
         )
     }
 
@@ -863,7 +812,8 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// Convenience single-call recovery (for callers without external settings).
+    /// Convenience single-call recovery (for tests without external settings).
+    #[cfg(test)]
     pub fn recover_interrupted(&self) -> Result<(usize, Option<InstallReceipt>)> {
         let lock = self.acquire_lock()?;
         let (restored, _journal, stale) = self.recover_files_locked(&lock)?;
@@ -882,7 +832,6 @@ impl TransactionManager {
             RemoveCreated(PathBuf),
             RestoreFromBackup {
                 target_path: PathBuf,
-                backup_path: PathBuf,
                 rec: &'a FilePatchRecord,
             },
         }
@@ -963,11 +912,7 @@ impl TransactionManager {
                 });
             }
 
-            plan.push(PlannedAction::RestoreFromBackup {
-                target_path,
-                backup_path,
-                rec,
-            });
+            plan.push(PlannedAction::RestoreFromBackup { target_path, rec });
         }
 
         let mut restored = 0usize;
@@ -977,25 +922,9 @@ impl TransactionManager {
                     fs::remove_file(&target_path)?;
                     restored += 1;
                 }
-                PlannedAction::RestoreFromBackup {
-                    target_path,
-                    backup_path,
-                    rec,
-                } => {
-                    let backup_bytes = fs::read(&backup_path).map_err(|_| {
-                        PatchError::Recovery(format!(
-                            "backup snapshot '{}' for '{}' is missing",
-                            rec.backup_name, rec.relative_path
-                        ))
-                    })?;
-                    let backup_sha = sha256_hex(&backup_bytes);
-                    if backup_sha != rec.original_sha256 {
-                        return Err(PatchError::ChecksumMismatch {
-                            target: format!("backup snapshot {}", rec.backup_name),
-                            expected: rec.original_sha256.clone(),
-                            actual: backup_sha,
-                        });
-                    }
+                PlannedAction::RestoreFromBackup { target_path, rec } => {
+                    let backup_bytes =
+                        self.read_verified_backup(&rec.backup_name, &rec.original_sha256)?;
                     write_atomic(&target_path, &backup_bytes)?;
                     let (_, verify_sha) = file_size_and_sha256(&target_path)?;
                     if verify_sha != rec.original_sha256 {

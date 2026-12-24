@@ -1013,7 +1013,7 @@ mod tests {
         inspect_install_health, ArchiveIssueKind, HealthCheckOptions, OverallHealth,
     };
     use crate::settings::{MemoryPrefsStore, TaaBackup};
-    use crate::tx::{PatchedBundleSlice, ReceiptBuildIdentity, StagedFile};
+    use crate::tx::{PatchedBundleSlice, ReceiptBuildIdentity, ReceiptMetadata, StagedFile};
     use crate::yooasset::{
         YooAssetEntry, YooBundleRecord, YooManifest, YooPackFileRecord, PIPELINE_SCRIPTABLE,
         YOOASSET_VERSION,
@@ -1144,18 +1144,20 @@ mod tests {
                 original_crc32: crc32(slice_a1_clean),
             }],
         };
-        tx.finalize_transaction_with_identity_locked(
+        tx.finalize_transaction_locked(
             &lock,
             prep,
-            "en",
-            Some("lani27"),
-            "rev-3299062",
-            "c1",
-            "m1",
-            build_id,
-            vec!["disable_taa".into()],
-            None,
-            true,
+            ReceiptMetadata {
+                language: "en",
+                source: Some("lani27"),
+                data_revision: "rev-3299062",
+                catalog_sha256: "c1",
+                mapping_sha256: "m1",
+                build_identity: build_id,
+                mods: vec!["disable_taa".into()],
+                async_shaders: true,
+                ..ReceiptMetadata::default()
+            },
         )
         .unwrap();
         drop(lock);
@@ -1510,22 +1512,22 @@ mod tests {
         tx.apply_files_locked(&lock, &prep, &staged).unwrap();
         let mut vers = BTreeMap::new();
         vers.insert("default_package".into(), "3330236".into());
-        tx.finalize_transaction_with_identity_locked(
+        tx.finalize_transaction_locked(
             &lock,
             prep,
-            "en",
-            Some("lani27"),
-            "rev-1",
-            "c1",
-            "m1",
-            ReceiptBuildIdentity {
-                assembly_sha256: Some(sha256_hex(b"ASM_V1")),
-                package_versions: vers,
-                patched_slices: vec![],
+            ReceiptMetadata {
+                language: "en",
+                source: Some("lani27"),
+                data_revision: "rev-1",
+                catalog_sha256: "c1",
+                mapping_sha256: "m1",
+                build_identity: ReceiptBuildIdentity {
+                    assembly_sha256: Some(sha256_hex(b"ASM_V1")),
+                    package_versions: vers,
+                    patched_slices: vec![],
+                },
+                ..ReceiptMetadata::default()
             },
-            vec![],
-            None,
-            false,
         )
         .unwrap();
         drop(lock);
@@ -1598,22 +1600,22 @@ mod tests {
         tx.apply_files_locked(&lock, &prep, &staged).unwrap();
         let mut vers_20 = BTreeMap::new();
         vers_20.insert("default_package".into(), "20".into());
-        tx.finalize_transaction_with_identity_locked(
+        tx.finalize_transaction_locked(
             &lock,
             prep,
-            "en",
-            Some("lani27"),
-            "rev-20",
-            "c",
-            "m",
-            ReceiptBuildIdentity {
-                assembly_sha256: Some(sha256_hex(b"ASM_V1")),
-                package_versions: vers_20,
-                patched_slices: vec![],
+            ReceiptMetadata {
+                language: "en",
+                source: Some("lani27"),
+                data_revision: "rev-20",
+                catalog_sha256: "c",
+                mapping_sha256: "m",
+                build_identity: ReceiptBuildIdentity {
+                    assembly_sha256: Some(sha256_hex(b"ASM_V1")),
+                    package_versions: vers_20,
+                    patched_slices: vec![],
+                },
+                ..ReceiptMetadata::default()
             },
-            vec![],
-            None,
-            false,
         )
         .unwrap();
         drop(lock);

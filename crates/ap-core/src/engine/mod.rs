@@ -21,8 +21,8 @@ use crate::settings::{
 };
 use crate::sources::TranslationOverlay;
 use crate::tx::{
-    InstallReceipt, ReceiptBuildIdentity, StagedFile, TransactionManager, RECEIPT_FILENAME,
-    REPAIR_JOURNAL_FILENAME,
+    InstallReceipt, ReceiptBuildIdentity, ReceiptMetadata, StagedFile, TransactionManager,
+    RECEIPT_FILENAME, REPAIR_JOURNAL_FILENAME,
 };
 use crate::yooasset::{discover_package_manifests, list_temp_part_files, KNOWN_YOO_PACKAGES};
 use baseline::BundleWorkspace;
@@ -812,18 +812,20 @@ impl PatchEngine {
             patched_slices,
         };
 
-        let receipt = tx.finalize_transaction_with_identity_locked(
+        let receipt = tx.finalize_transaction_locked(
             &lock,
             prep,
-            &catalog_idx.language,
-            Some(&catalog_idx.source_id),
-            &pack.mapping.revision,
-            &pack.catalog_gz_sha256,
-            &pack.mapping_sha256,
-            build_identity,
-            active_mods,
-            opts.mob_distance_increase,
-            opts.async_shaders,
+            ReceiptMetadata {
+                language: &catalog_idx.language,
+                source: Some(&catalog_idx.source_id),
+                data_revision: &pack.mapping.revision,
+                catalog_sha256: &pack.catalog_gz_sha256,
+                mapping_sha256: &pack.mapping_sha256,
+                build_identity,
+                mods: active_mods,
+                mob_distance_increase: opts.mob_distance_increase,
+                async_shaders: opts.async_shaders,
+            },
         )?;
 
         // 9. Optional News cache written into HTTPCache (non-fatal to committed game patches).
