@@ -10,8 +10,8 @@ use ap_core::serialized::{map_typetree_fields, FieldLookup, SerializedFile};
 use ap_core::unityfs::UnityFsBundle;
 use ap_core::vstring::VStringPool;
 use ap_core::yooasset::{
-    discover_package_manifests, load_package_manifest, locate_archive_file_named, ManifestOnDisk,
-    YooManifest, PIPELINE_SCRIPTABLE,
+    discover_package_manifests, locate_archive_file_named, ManifestOnDisk, YooManifest,
+    PIPELINE_SCRIPTABLE,
 };
 use clap::Subcommand;
 use std::collections::{BTreeSet, HashMap};
@@ -187,6 +187,16 @@ fn load_verified_manifests(data_dir: &Path, package: &str) -> Result<Vec<Manifes
     Ok(discovery.manifests)
 }
 
+/// Load the newest manifest of `package`, failing if any manifest is corrupt or none exist.
+fn load_primary_verified_manifest(data_dir: &Path, package: &str) -> Result<ManifestOnDisk> {
+    load_verified_manifests(data_dir, package)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            PatchError::MissingContent(format!("no manifest found for package '{package}'"))
+        })
+}
+
 /// Whether bundles are slices of a shared pack archive rather than standalone archives.
 fn has_packed_bundles(manifest: &YooManifest) -> bool {
     manifest.pipeline == PIPELINE_SCRIPTABLE && !manifest.pack_files.is_empty()
@@ -287,7 +297,7 @@ fn load_keys_and_vpool(game_dir: &Path, zip_path: &Path) -> Result<InstallContex
     let engine = PatchEngine::new(game_dir, default_state_dir(game_dir));
     let keys = engine.extract_keys(&pack.mapping)?;
     let data_dir = engine.data_dir();
-    let raw_base = load_package_manifest(&data_dir, "raw_base_package")?;
+    let raw_base = load_primary_verified_manifest(&data_dir, "raw_base_package")?;
     let (_, vpool) = load_vstring_pool(&data_dir, &raw_base, pack.mapping.pool_self_id, &keys)?;
     Ok(InstallContext {
         keys,
@@ -334,7 +344,7 @@ fn run_inspect_bundle(
         })?;
         let InstallContext { keys, vpool, .. } = load_keys_and_vpool(g, z)?;
         let data_dir = g.join("AzurPromiliaJP_Data");
-        let manifest = load_package_manifest(&data_dir, package)?;
+        let manifest = load_primary_verified_manifest(&data_dir, package)?;
         let vid = vpool.find_id(asset_path).ok_or_else(|| {
             PatchError::MissingContent(format!("asset '{asset_path}' not in VString pool"))
         })?;
@@ -1044,7 +1054,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let base_plain = write_raw_package(data_dir, "raw_base_package", "1", b"base");
-        let raw_base = load_package_manifest(data_dir, "raw_base_package").unwrap();
+        let raw_base = load_primary_verified_manifest(data_dir, "raw_base_package").unwrap();
         let vpool = VStringPool::from_strings(vec![Some(TABLE_ASSET.into())], 1);
         let load = || load_table_data(data_dir, &raw_base, &vpool, TABLE_ASSET, &KEYS);
 
