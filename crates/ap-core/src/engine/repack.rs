@@ -3,7 +3,10 @@ use crate::catalog::NewsCatalog;
 use crate::error::{PatchError, Result};
 use crate::hash::{crc32, md5_hex, sha256_hex};
 use crate::news::{fetch_and_splice_article, write_news_to_http_cache, NewsApplyOutcome};
-use crate::settings::{capture_taa_backup, format_async_shaders_config, PrefsStore, TaaBackup};
+use crate::settings::{
+    capture_taa_backup, format_async_shaders_config, parse_async_shaders_config, PrefsStore,
+    TaaBackup,
+};
 use crate::tx::{InstallReceipt, PatchedBundleSlice, StagedFile, TransactionManager};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -259,15 +262,7 @@ pub(super) fn stage_boot_config(
     let prev_async_shaders = orig_boot_opt
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
-        .map(|text| {
-            text.lines().any(|l| {
-                l.trim()
-                    .strip_prefix("d3d11-runtime-async-shader=")
-                    .map(|v| v.trim() == "1")
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+        .is_some_and(parse_async_shaders_config);
     if orig_boot_opt.is_some() || async_shaders {
         let orig_text = match &orig_boot_opt {
             Some(b) => String::from_utf8(b.clone()).map_err(|e| {
@@ -362,4 +357,35 @@ pub(super) fn apply_news_cache(
         }
     }
     news
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::read_async_shaders;
+
+    #[test]
+    fn stage_boot_config_agrees_with_read_async_shaders_on_duplicate_keys() {
+        for (text, expected) in [
+            (
+                "d3d11-runtime-async-shader=0\nd3d11-runtime-async-shader=1\n",
+                false,
+            ),
+            (
+                "d3d11-runtime-async-shader=1\nd3d11-runtime-async-shader=0\n",
+                true,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let game = tmp.path().join("game");
+            let boot = game.join("AzurPromiliaJP_Data").join("boot.config");
+            std::fs::create_dir_all(boot.parent().unwrap()).unwrap();
+            std::fs::write(&boot, text).unwrap();
+
+            let tx = TransactionManager::new(&game, &tmp.path().join("state"));
+            let prev = stage_boot_config(&tx, false, &mut Vec::new()).unwrap();
+            assert_eq!(prev, expected);
+            assert_eq!(read_async_shaders(&boot).unwrap(), expected);
+        }
+    }
 }

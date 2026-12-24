@@ -1,6 +1,6 @@
 use crate::codec::{playerprefs_decode, playerprefs_encode};
 use crate::error::{PatchError, Result};
-use crate::hash::{playerprefs_reg_key, sha256_hex};
+use crate::hash::playerprefs_reg_key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,25 +8,30 @@ use std::path::{Path, PathBuf};
 
 pub const BOOT_ASYNC_SHADER_KEY: &str = "d3d11-runtime-async-shader";
 pub const YOSTAR_REGISTRY_SUBKEY: &str = r"Software\YostarJP\AzurPromiliaJP";
-pub const JP_LAUNCHER_API_BASE: &str = "https://api-launcher-jp.yo-star.com";
 
 // ---------------------------------------------------------------------------
 // 1. DX11 Async Shaders (`AzurPromiliaJP_Data/boot.config`)
 // ---------------------------------------------------------------------------
 
-/// Read whether `d3d11-runtime-async-shader=1` is set in `boot.config`.
+/// Parse whether `d3d11-runtime-async-shader=1` is set in `boot.config` text. The first occurrence
+/// of the key wins; an absent key is disabled.
+pub fn parse_async_shaders_config(text: &str) -> bool {
+    text.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix(BOOT_ASYNC_SHADER_KEY)?
+                .strip_prefix('=')
+        })
+        .is_some_and(|val| val.trim() == "1")
+}
+
+/// Read whether `d3d11-runtime-async-shader=1` is set in the `boot.config` file.
 pub fn read_async_shaders(boot_config_path: &Path) -> Result<bool> {
     if !boot_config_path.is_file() {
         return Ok(false);
     }
     let text = fs::read_to_string(boot_config_path)?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("d3d11-runtime-async-shader=") {
-            return Ok(val.trim() == "1");
-        }
-    }
-    Ok(false)
+    Ok(parse_async_shaders_config(&text))
 }
 
 /// Compute updated `boot.config` text toggling `d3d11-runtime-async-shader=0|1`, preserving
@@ -82,17 +87,6 @@ pub fn format_async_shaders_config(existing: &str, enabled: bool) -> String {
         }
     }
     out
-}
-
-/// Toggle `d3d11-runtime-async-shader=0|1` atomically in `boot.config`, preserving line endings and all other lines.
-pub fn write_async_shaders(boot_config_path: &Path, enabled: bool) -> Result<()> {
-    let existing = if boot_config_path.is_file() {
-        fs::read_to_string(boot_config_path)?
-    } else {
-        String::new()
-    };
-    let out = format_async_shaders_config(&existing, enabled);
-    crate::tx::write_atomic(boot_config_path, out.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -262,17 +256,6 @@ pub fn write_disable_taa<S: PrefsStore>(
     Ok(())
 }
 
-/// Apply the Disable TAA mod by capturing current values and setting `setting_{uid}_36_h...` and
-/// `setting_{uid}_42_h...` to the XOR+Base64 encoding of `"1"` (null-terminated `REG_BINARY`).
-pub fn apply_disable_taa<S: PrefsStore>(
-    store: &mut S,
-    prefs_xor_key: &[u8; 16],
-) -> Result<TaaBackup> {
-    let backup = capture_taa_backup(store, prefs_xor_key)?;
-    write_disable_taa(store, &backup, prefs_xor_key)?;
-    Ok(backup)
-}
-
 /// Restore previous TAA PlayerPrefs values from a `TaaBackup`.
 pub fn restore_taa<S: PrefsStore>(store: &mut S, backup: &TaaBackup) -> Result<()> {
     match &backup.prev_36 {
@@ -287,40 +270,7 @@ pub fn restore_taa<S: PrefsStore>(store: &mut S, backup: &TaaBackup) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Official JP CDN Signing (`client_sign` + `app.asar` salt extraction)
-// ---------------------------------------------------------------------------
-
-/// Compute Yostar JP launcher `client_sign` header: `lowercase_hex(SHA256(body_json + salt))`.
-pub fn compute_cdn_client_sign(body_json: &str, salt: &str) -> String {
-    let mut data = Vec::with_capacity(body_json.len() + salt.len());
-    data.extend_from_slice(body_json.as_bytes());
-    data.extend_from_slice(salt.as_bytes());
-    sha256_hex(&data)
-}
-
-/// Extract the 32-char uppercase hex signing salt from the official launcher's `app.asar` (`salt: "..."`).
-pub fn extract_launcher_salt_from_asar(asar_bytes: &[u8]) -> Result<String> {
-    let needle = b"salt: \"";
-    for window_start in 0..asar_bytes.len().saturating_sub(needle.len() + 33) {
-        if &asar_bytes[window_start..window_start + needle.len()] == needle {
-            let s_start = window_start + needle.len();
-            let candidate = &asar_bytes[s_start..s_start + 32];
-            if asar_bytes.get(s_start + 32) == Some(&b'"')
-                && candidate
-                    .iter()
-                    .all(|&b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-            {
-                return Ok(String::from_utf8(candidate.to_vec()).unwrap());
-            }
-        }
-    }
-    Err(PatchError::MissingContent(
-        "launcher signing salt not found in app.asar".into(),
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// 4. Game Installation Auto-Detection
+// 3. Game Installation Auto-Detection
 // ---------------------------------------------------------------------------
 
 /// Return true if `dir` looks like a valid Azur Promilia JP game root.
@@ -359,6 +309,42 @@ pub fn detect_game_dir_from_player_log(log_text: &str) -> Option<PathBuf> {
     None
 }
 
+/// Open the HKCU/HKLM Uninstall entries (native and WOW6432Node) whose lowercased key name
+/// satisfies `matches_name`.
+#[cfg(windows)]
+fn uninstall_entries(matches_name: impl Fn(&str) -> bool) -> Vec<winreg::RegKey> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+    let mut entries = Vec::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].map(RegKey::predef) {
+        for sub in [
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let Ok(uninstall) = root.open_subkey(sub) else {
+                continue;
+            };
+            for name in uninstall.enum_keys().flatten() {
+                if !matches_name(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Ok(entry) = uninstall.open_subkey(&name) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Read a non-empty, unquoted `InstallLocation` from an Uninstall entry.
+#[cfg(windows)]
+fn uninstall_install_location(entry: &winreg::RegKey) -> Option<PathBuf> {
+    let loc = entry.get_value::<String, _>("InstallLocation").ok()?;
+    let trimmed = loc.trim().trim_matches('"');
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 /// Best-effort read-only auto-detection of the Azur Promilia JP installation directory.
 pub fn detect_game_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -376,44 +362,13 @@ pub fn detect_game_dir() -> Option<PathBuf> {
 
     // 2. Windows Uninstall registry entries mentioning Azur Promilia / AZUPRO_JP.
     #[cfg(windows)]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-        use winreg::RegKey;
-        let roots = [
-            RegKey::predef(HKEY_CURRENT_USER),
-            RegKey::predef(HKEY_LOCAL_MACHINE),
-        ];
-        let subkeys = [
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        ];
-        for root in &roots {
-            for sub in &subkeys {
-                let Ok(uninstall) = root.open_subkey(sub) else {
-                    continue;
-                };
-                for name in uninstall.enum_keys().flatten() {
-                    let lower = name.to_ascii_lowercase();
-                    if !(lower.contains("azupro")
-                        || lower.contains("promilia")
-                        || lower.contains("yostar"))
-                    {
-                        continue;
-                    }
-                    let Ok(entry) = uninstall.open_subkey(&name) else {
-                        continue;
-                    };
-                    if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
-                        let trimmed = loc.trim().trim_matches('"');
-                        if !trimmed.is_empty() {
-                            let p = PathBuf::from(trimmed);
-                            candidates.push(p.clone());
-                            if let Some(parent) = p.parent() {
-                                candidates.push(parent.join("AZUPRO_JP"));
-                            }
-                        }
-                    }
-                }
+    for entry in uninstall_entries(|name| {
+        name.contains("azupro") || name.contains("promilia") || name.contains("yostar")
+    }) {
+        if let Some(p) = uninstall_install_location(&entry) {
+            candidates.push(p.clone());
+            if let Some(parent) = p.parent() {
+                candidates.push(parent.join("AZUPRO_JP"));
             }
         }
     }
@@ -458,42 +413,16 @@ pub fn detect_launcher_exe(game_dir: Option<&Path>) -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
-        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-        use winreg::RegKey;
-        let roots = [
-            RegKey::predef(HKEY_CURRENT_USER),
-            RegKey::predef(HKEY_LOCAL_MACHINE),
-        ];
-        let subkeys = [
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        ];
-        for root in &roots {
-            for sub in &subkeys {
-                let Ok(uninstall) = root.open_subkey(sub) else {
-                    continue;
-                };
-                for name in uninstall.enum_keys().flatten() {
-                    let lower = name.to_ascii_lowercase();
-                    if !(lower.contains("azupro_jp_gamelauncher") || lower.contains("yostar")) {
-                        continue;
-                    }
-                    let Ok(entry) = uninstall.open_subkey(&name) else {
-                        continue;
-                    };
-                    if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
-                        let trimmed = loc.trim().trim_matches('"');
-                        if !trimmed.is_empty() {
-                            let p = PathBuf::from(trimmed);
-                            candidates.push(p.join(LAUNCHER_EXE_NAME));
-                            candidates.push(p.join(LAUNCHER_DIR_NAME).join(LAUNCHER_EXE_NAME));
-                        }
-                    }
-                    if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
-                        if let Some(p) = launcher_path_from_display_icon(&icon) {
-                            candidates.push(p);
-                        }
-                    }
+        for entry in uninstall_entries(|name| {
+            name.contains("azupro_jp_gamelauncher") || name.contains("yostar")
+        }) {
+            if let Some(p) = uninstall_install_location(&entry) {
+                candidates.push(p.join(LAUNCHER_EXE_NAME));
+                candidates.push(p.join(LAUNCHER_DIR_NAME).join(LAUNCHER_EXE_NAME));
+            }
+            if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
+                if let Some(p) = launcher_path_from_display_icon(&icon) {
+                    candidates.push(p);
                 }
             }
         }
@@ -548,23 +477,19 @@ mod tests {
 
     #[test]
     fn test_boot_config_async_shaders_toggle() {
-        let dir = tempfile::tempdir().unwrap();
-        let boot = dir.path().join("boot.config");
-        fs::write(
-            &boot,
-            "gfx-enable-gfx-jobs=1\r\nd3d11-runtime-async-shader=0\r\n",
-        )
-        .unwrap();
-        assert!(!read_async_shaders(&boot).unwrap());
+        let original = "gfx-enable-gfx-jobs=1\r\nd3d11-runtime-async-shader=0\r\n";
+        assert!(!parse_async_shaders_config(original));
 
-        write_async_shaders(&boot, true).unwrap();
-        assert!(read_async_shaders(&boot).unwrap());
-        let text = fs::read_to_string(&boot).unwrap();
-        assert!(text.contains("gfx-enable-gfx-jobs=1\r\n"));
-        assert!(text.contains("d3d11-runtime-async-shader=1\r\n"));
+        let on = format_async_shaders_config(original, true);
+        assert_eq!(
+            on,
+            "gfx-enable-gfx-jobs=1\r\nd3d11-runtime-async-shader=1\r\n"
+        );
+        assert!(parse_async_shaders_config(&on));
 
-        write_async_shaders(&boot, false).unwrap();
-        assert!(!read_async_shaders(&boot).unwrap());
+        let off = format_async_shaders_config(&on, false);
+        assert_eq!(off, original);
+        assert!(!parse_async_shaders_config(&off));
 
         // Real boot.config omits a trailing newline; toggling 0 <-> 1 must keep the exact byte length.
         let no_nl = "gfx-enable-gfx-jobs=1\r\nd3d11-runtime-async-shader=0";
@@ -590,6 +515,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_async_shader_keys_use_the_first_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = dir.path().join("boot.config");
+        for (text, expected) in [
+            (
+                "d3d11-runtime-async-shader=0\nd3d11-runtime-async-shader=1\n",
+                false,
+            ),
+            (
+                "d3d11-runtime-async-shader=1\nd3d11-runtime-async-shader=0\n",
+                true,
+            ),
+        ] {
+            fs::write(&boot, text).unwrap();
+            assert_eq!(parse_async_shaders_config(text), expected);
+            assert_eq!(read_async_shaders(&boot).unwrap(), expected);
+
+            // Toggling rewrites every duplicate, so the result never depends on which one is read.
+            for enabled in [false, true] {
+                let toggled = format_async_shaders_config(text, enabled);
+                assert_eq!(parse_async_shaders_config(&toggled), enabled);
+                assert_eq!(toggled.len(), text.len());
+            }
+        }
+    }
+
+    #[test]
     fn test_disable_taa_prefs_roundtrip() {
         let mut store = MemoryPrefsStore::default();
         let xor_key = *b"0123456789abcdef";
@@ -599,7 +551,8 @@ mod tests {
             .set_binary(&playerprefs_reg_key("lastUid"), &last_uid_val)
             .unwrap();
 
-        let backup = apply_disable_taa(&mut store, &xor_key).unwrap();
+        let backup = capture_taa_backup(&store, &xor_key).unwrap();
+        write_disable_taa(&mut store, &backup, &xor_key).unwrap();
         assert_eq!(backup.uid, "987654321");
         let v36 = store.get_binary(&backup.key_36).unwrap().unwrap();
         assert_eq!(
@@ -610,16 +563,6 @@ mod tests {
         restore_taa(&mut store, &backup).unwrap();
         assert_eq!(store.get_binary(&backup.key_36).unwrap(), None);
         assert_eq!(store.get_binary(&backup.key_42).unwrap(), None);
-    }
-
-    #[test]
-    fn test_cdn_sign_and_asar_salt() {
-        let fake_asar =
-            b"header... const cfg = { salt: \"ABCDEF0123456789FEDCBA9876543210\" }; ...";
-        let salt = extract_launcher_salt_from_asar(fake_asar).unwrap();
-        assert_eq!(salt, "ABCDEF0123456789FEDCBA9876543210");
-        let sig = compute_cdn_client_sign("{\"version\":\"1.0.1\"}", &salt);
-        assert_eq!(sig.len(), 64);
     }
 
     #[test]
