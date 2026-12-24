@@ -27,6 +27,7 @@ Lani27 packs are checked against the SHA-256 digests published in its `channel.j
 - **Optional mods.** Camera fade, motion blur, radial blur, camera shake, camera smoothing, HUD UID hiding, mob render distance (`--mob-distance`), DX11 async shaders (`--async-shaders`), and TAA disable (`--disable-taa`).
 - **Public news cache.** Translates live JP announcements into BestHTTP `HTTPCache` (`--news`).
 - **Full-text camera hook.** Optional `--full-text` toggle; requires the managed HybridCLR helper already present under `LocalLow\YostarJP\AzurPromiliaJP\CodeRes\HybridCLR\HotfixDlls` (not bundled here).
+- **Kibo HUD overlays (experimental branch).** Optional `--kibo-hud-range`, `--kibo-capture-book`, and `--kibo-egg-hud` HybridCLR overlays (plus configurable range caps); mutually exclusive with `--full-text`.
 
 ## Download
 

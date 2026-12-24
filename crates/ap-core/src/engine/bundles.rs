@@ -6,7 +6,8 @@ use crate::catalog::{
 };
 use crate::error::{PatchError, Result};
 use crate::hotfix::{
-    find_kibo_hud_files, hotfix_dir, HotfixBackup, HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME,
+    find_kibo_hud_files, hotfix_dir, is_ap_patcher_hotfix_shim, HotfixBackup, HOTFIX_ASSEMBLY_NAME,
+    HOTFIX_MANIFEST_NAME,
 };
 use crate::serialized::{
     apply_full_text_camera_hook, apply_graphic_patch_in_bundle, apply_grouped_object_edits,
@@ -14,6 +15,7 @@ use crate::serialized::{
     parse_unity_aligned_string, patch_packed_startup_csv, patch_static_ui_table,
     resolve_assetbundle_container_path_ids, SerializedFile, CLASS_MONO_BEHAVIOUR, CLASS_TEXT_ASSET,
 };
+use crate::tx::TransactionManager;
 use crate::vstring::VStringPool;
 use crate::yooasset::YooManifest;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -436,6 +438,7 @@ pub(super) fn patch_graphics(
 /// apply do not count, because this apply is about to remove them. Kibo HUD files that would stay
 /// are refused, because our own shim is not that helper.
 pub(super) fn require_full_text_helper(
+    tx: &TransactionManager,
     user_cache_dir: &Path,
     prior_hotfix: Option<&HotfixBackup>,
 ) -> Result<()> {
@@ -444,9 +447,24 @@ pub(super) fn require_full_text_helper(
     let ours_would_stay = match prior_hotfix {
         None => !ours.is_empty(),
         Some(b) => {
-            ours.contains(&HOTFIX_ASSEMBLY_NAME)
-                && !b.restores_to_absent(HOTFIX_ASSEMBLY_NAME)
-                && !b.restores_other_contents(HOTFIX_ASSEMBLY_NAME)
+            if !ours.contains(&HOTFIX_ASSEMBLY_NAME) || b.restores_to_absent(HOTFIX_ASSEMBLY_NAME) {
+                false
+            } else if !b.restores_other_contents(HOTFIX_ASSEMBLY_NAME) {
+                true
+            } else {
+                match b
+                    .files
+                    .iter()
+                    .find(|f| f.name == HOTFIX_ASSEMBLY_NAME && !f.originally_absent)
+                {
+                    Some(rec) => {
+                        let original =
+                            tx.read_verified_backup(&rec.backup_name, &rec.original_sha256)?;
+                        is_ap_patcher_hotfix_shim(&original)
+                    }
+                    None => true,
+                }
+            }
         }
     };
     if ours_would_stay {
@@ -692,32 +710,44 @@ mod tests {
             KIBO_HUD_CONFIG_NAME,
         };
         let tmp = tempfile::tempdir().unwrap();
-        let cache = tmp.path();
-        let dir = hotfix_dir(cache);
+        let game = tmp.path().join("game");
+        let state = tmp.path().join("state");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&game).unwrap();
+        let tx = TransactionManager::new(&game, &state);
+        let dir = hotfix_dir(&cache);
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
-        let error = |prior: Option<&HotfixBackup>| match require_full_text_helper(cache, prior) {
-            Err(PatchError::Mod(message)) => message,
-            other => panic!("expected a mod error, got {other:?}"),
-        };
-        let prior = |originally_absent, original: &[u8]| HotfixBackup {
-            hotfix_dir: dir.clone(),
-            created_dir_levels: 0,
-            files: vec![HotfixFileRecord {
-                name: HOTFIX_ASSEMBLY_NAME.into(),
-                originally_absent,
-                original_sha256: sha256_hex(original),
-                original_size: original.len() as u64,
-                pre_tx_sha256: None,
-                patched_sha256: sha256_hex(HOTFIX_ASSEMBLY),
-                patched_size: HOTFIX_ASSEMBLY.len() as u64,
-                backup_name: String::new(),
-            }],
+        let error =
+            |prior: Option<&HotfixBackup>| match require_full_text_helper(&tx, &cache, prior) {
+                Err(PatchError::Mod(message)) => message,
+                other => panic!("expected a mod error, got {other:?}"),
+            };
+        let prior = |originally_absent, original: &[u8]| {
+            let (backup_name, original_sha256) = if originally_absent {
+                (String::new(), String::new())
+            } else {
+                tx.store_verified_backup(original).unwrap()
+            };
+            HotfixBackup {
+                hotfix_dir: dir.clone(),
+                created_dir_levels: 0,
+                files: vec![HotfixFileRecord {
+                    name: HOTFIX_ASSEMBLY_NAME.into(),
+                    originally_absent,
+                    original_sha256,
+                    original_size: original.len() as u64,
+                    pre_tx_sha256: None,
+                    patched_sha256: sha256_hex(HOTFIX_ASSEMBLY),
+                    patched_size: HOTFIX_ASSEMBLY.len() as u64,
+                    backup_name,
+                }],
+            }
         };
 
         write(HOTFIX_ASSEMBLY_NAME, b"USER_DLL");
         write(HOTFIX_MANIFEST_NAME, HOTFIX_MANIFEST_XML.as_bytes());
-        require_full_text_helper(cache, None).unwrap();
+        require_full_text_helper(&tx, &cache, None).unwrap();
 
         // Orphaned shims of this and an older build.
         let older_shim: Vec<u8> = "ApPatcher.KiboHud.dll"
@@ -733,10 +763,12 @@ mod tests {
             assert!(message.contains(&dir.display().to_string()), "{message}");
         }
 
-        // With a receipt, what matters is what this apply puts back.
+        // With a receipt, what matters is what this apply puts back — including when a pre-fix
+        // receipt backed up an older ap-patcher shim as its "original".
         write(HOTFIX_ASSEMBLY_NAME, HOTFIX_ASSEMBLY);
-        require_full_text_helper(cache, Some(&prior(false, b"USER_DLL"))).unwrap();
+        require_full_text_helper(&tx, &cache, Some(&prior(false, b"USER_DLL"))).unwrap();
         assert!(error(Some(&prior(false, HOTFIX_ASSEMBLY))).contains("Kibo HUD"));
+        assert!(error(Some(&prior(false, &older_shim))).contains("Kibo HUD"));
         assert!(!error(Some(&prior(true, b""))).contains("Kibo HUD"));
 
         for name in [KIBO_HUD_ASSEMBLY_NAME, KIBO_HUD_CONFIG_NAME] {

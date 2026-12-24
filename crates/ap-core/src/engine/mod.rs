@@ -376,8 +376,18 @@ impl PatchEngine {
             }
             paths.push(cache);
         }
+        let mut hotfix_dirs = Vec::new();
         if let Ok(user_cache) = self.resolved_user_cache_dir() {
-            let dir = hotfix_dir(&user_cache);
+            hotfix_dirs.push(hotfix_dir(&user_cache));
+        }
+        if let Ok(Some(receipt)) = self.tx().load_receipt() {
+            if let Some(hotfix) = receipt.hotfix_backup {
+                if !hotfix_dirs.contains(&hotfix.hotfix_dir) {
+                    hotfix_dirs.push(hotfix.hotfix_dir);
+                }
+            }
+        }
+        for dir in hotfix_dirs {
             for name in HOTFIX_FILE_NAMES {
                 paths.push(dir.join(name));
             }
@@ -686,7 +696,7 @@ impl PatchEngine {
         let full_text_hooked = opts.enable_full_text;
         let kibo_hud_deployed = opts.kibo_hud.any_enabled();
         if full_text_hooked {
-            require_full_text_helper(&self.resolved_user_cache_dir()?, prior_hotfix)?;
+            require_full_text_helper(&tx, &self.resolved_user_cache_dir()?, prior_hotfix)?;
         }
         if full_text_hooked || kibo_hud_deployed {
             hook_hotfix_camera(
