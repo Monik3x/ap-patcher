@@ -42,6 +42,18 @@ pub struct HealthSnapshot {
     pub purge_plan: Result<Vec<String>, String>,
 }
 
+/// Whether a health report and an install status describe the same on-disk state.
+fn health_matches_status(report: &InstallHealthReport, status: &CoreStatus) -> bool {
+    report.assembly_sha256 == status.assembly_sha256
+        && report.build_drift == status.build_drift
+        && report.interrupted_transaction == status.interrupted_transaction
+        && report.repair_journal_present == status.repair_journal_present
+        && report
+            .packages
+            .iter()
+            .all(|p| p.active_version.as_ref() == status.packages.get(&p.package))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticAction {
     Check,
@@ -1022,16 +1034,10 @@ impl AppState {
                         continue;
                     }
                     if let Some(previous) = self.health_snapshot() {
-                        if !result.as_ref().is_ok_and(|s| {
-                            let r = &previous.report;
-                            r.assembly_sha256 == s.status.assembly_sha256
-                                && r.build_drift == s.status.build_drift
-                                && r.interrupted_transaction == s.status.interrupted_transaction
-                                && r.repair_journal_present == s.status.repair_journal_present
-                                && r.packages.iter().all(|p| {
-                                    p.active_version.as_ref() == s.status.packages.get(&p.package)
-                                })
-                        }) {
+                        if !result
+                            .as_ref()
+                            .is_ok_and(|s| health_matches_status(&previous.report, &s.status))
+                        {
                             self.health = None;
                         }
                     }
@@ -1047,15 +1053,7 @@ impl AppState {
                         continue;
                     }
                     if let (Some(previous), Ok(fresh)) = (self.inspection(), &result) {
-                        let r = &fresh.report;
-                        if r.assembly_sha256 != previous.assembly_sha256
-                            || r.build_drift != previous.build_drift
-                            || r.interrupted_transaction != previous.interrupted_transaction
-                            || r.repair_journal_present != previous.repair_journal_present
-                            || !r.packages.iter().all(|p| {
-                                p.active_version.as_ref() == previous.packages.get(&p.package)
-                            })
-                        {
+                        if !health_matches_status(&fresh.report, previous) {
                             self.summary = None;
                         }
                     }

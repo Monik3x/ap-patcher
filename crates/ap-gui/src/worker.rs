@@ -5,7 +5,8 @@ use crate::state::{
 };
 use ap_core::catalog::{default_state_dir, DataPackSummary};
 use ap_core::channel::{
-    download_data_pack, fetch_channel, load_data_pack_file, LoadedDataPack, DEFAULT_CHANNEL_URL,
+    download_data_pack, fetch_channel, load_data_pack_file, ChannelManifest, LoadedDataPack,
+    DEFAULT_CHANNEL_URL,
 };
 use ap_core::engine::{BuildDrift, PatchEngine, PatchOptions};
 use ap_core::health::{ArchiveIssueKind, InstallHealthReport, OverallHealth};
@@ -117,28 +118,7 @@ pub fn start_load_local_zip(state: &mut AppState, ctx: &egui::Context) {
     thread::spawn(move || {
         let _done = DoneGuard::new(tx.clone(), ctx.clone());
         match load_and_validate_pack(&p) {
-            Ok((pack, summary)) => {
-                send_msg(
-                    &tx,
-                    &ctx,
-                    WorkerMsg::Log(format!(
-                        "Loaded {} ({} entries, {} graphics, {} UI layouts, {} optional mods)",
-                        p.display(),
-                        summary.total_entries,
-                        summary.graphics_count,
-                        summary.ui_layouts_count,
-                        summary.optional_mods_count
-                    )),
-                );
-                send_msg(
-                    &tx,
-                    &ctx,
-                    WorkerMsg::PackLoaded {
-                        pack: Box::new(pack),
-                        summary,
-                    },
-                );
-            }
+            Ok((pack, summary)) => log_pack_loaded(&tx, &ctx, &p, pack, summary),
             Err(msg) => send_msg(&tx, &ctx, WorkerMsg::Log(msg)),
         }
     });
@@ -155,71 +135,40 @@ pub fn start_sync_from_github(state: &mut AppState, ctx: &egui::Context) {
 
     thread::spawn(move || {
         let _done = DoneGuard::new(tx.clone(), ctx.clone());
-        match fetch_channel(DEFAULT_CHANNEL_URL) {
-            Ok(channel) => {
-                let msg = format!(
-                    "Downloading data {} ({} bytes)...",
-                    channel.data.version, channel.data.size
-                );
+        let channel = match fetch_channel(DEFAULT_CHANNEL_URL) {
+            Ok(channel) => channel,
+            Err(e) => {
                 send_msg(
                     &tx,
                     &ctx,
-                    WorkerMsg::Progress {
-                        fraction: Some(0.25),
-                        detail: msg.clone(),
-                    },
+                    WorkerMsg::Log(format!("Channel sync failed: {e}")),
                 );
-                send_msg(&tx, &ctx, WorkerMsg::Log(msg));
-
-                match download_data_pack(&channel, &dest) {
-                    Ok(pack) => {
-                        send_msg(
-                            &tx,
-                            &ctx,
-                            WorkerMsg::Progress {
-                                fraction: Some(0.85),
-                                detail: "Verifying downloaded data pack...".into(),
-                            },
-                        );
-                        match DataPackSummary::from_parts(
-                            &pack.catalog,
-                            &pack.mapping,
-                            pack.news.as_ref(),
-                        ) {
-                            Ok(summary) => {
-                                send_msg(
-                                    &tx,
-                                    &ctx,
-                                    WorkerMsg::Log(format!(
-                                        "Synced & verified {} ({} entries).",
-                                        channel.data.version, summary.total_entries
-                                    )),
-                                );
-                                send_msg(
-                                    &tx,
-                                    &ctx,
-                                    WorkerMsg::PackLoaded {
-                                        pack: Box::new(pack),
-                                        summary,
-                                    },
-                                );
-                            }
-                            Err(e) => send_msg(
-                                &tx,
-                                &ctx,
-                                WorkerMsg::Log(format!("Validation error: {e}")),
-                            ),
-                        }
-                    }
-                    Err(e) => send_msg(&tx, &ctx, WorkerMsg::Log(format!("Download failed: {e}"))),
-                }
+                return;
             }
-            Err(e) => send_msg(
-                &tx,
-                &ctx,
-                WorkerMsg::Log(format!("Channel sync failed: {e}")),
-            ),
-        }
+        };
+        let Some(pack) = download_channel_pack(&tx, &ctx, &channel, &dest, 0.25) else {
+            return;
+        };
+        send_progress(&tx, &ctx, 0.85, "Verifying downloaded data pack...".into());
+        let Some(summary) = validate_pack(&tx, &ctx, &pack) else {
+            return;
+        };
+        send_msg(
+            &tx,
+            &ctx,
+            WorkerMsg::Log(format!(
+                "Synced & verified {} ({} entries).",
+                channel.data.version, summary.total_entries
+            )),
+        );
+        send_msg(
+            &tx,
+            &ctx,
+            WorkerMsg::PackLoaded {
+                pack: Box::new(pack),
+                summary,
+            },
+        );
     });
 }
 
@@ -253,67 +202,7 @@ pub fn start_sync_selected_source(state: &mut AppState, ctx: &egui::Context) {
 
     thread::spawn(move || {
         let _done = DoneGuard::new(tx.clone(), ctx.clone());
-        let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
-        match sync_source_with_progress(
-            source,
-            &language,
-            &out_dir,
-            None,
-            None,
-            UpstreamRevision::Pinned,
-            |frac, detail| {
-                send_msg(
-                    &tx_prog,
-                    &ctx_prog,
-                    WorkerMsg::Progress {
-                        fraction: Some(frac),
-                        detail: detail.to_string(),
-                    },
-                );
-            },
-        ) {
-            Ok(outcome) => {
-                let summary = outcome
-                    .overlay
-                    .as_ref()
-                    .map(|ov| ov.describe())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{} [{}] @ {} ({} entries)",
-                            source.descriptor().name,
-                            language,
-                            outcome.report.upstream_ref,
-                            outcome.report.entry_count
-                        )
-                    });
-                send_msg(
-                    &tx,
-                    &ctx,
-                    WorkerMsg::Log(format!(
-                        "Synced {} -> {} (SHA-256: {})",
-                        summary,
-                        outcome.report.output_path.display(),
-                        outcome.report.output_sha256
-                    )),
-                );
-                send_msg(
-                    &tx,
-                    &ctx,
-                    WorkerMsg::OverlaySynced {
-                        source,
-                        language,
-                        path: outcome.report.output_path,
-                        summary,
-                    },
-                );
-            }
-            Err(e) => send_msg(
-                &tx,
-                &ctx,
-                WorkerMsg::Log(format!("Source sync failed ({source} [{language}]): {e}")),
-            ),
-        }
+        sync_managed_overlay(&tx, &ctx, source, language, &out_dir, |f| f);
     });
 }
 
@@ -332,7 +221,7 @@ fn log_pack_loaded(
     tx: &Sender<WorkerMsg>,
     ctx: &egui::Context,
     path: &Path,
-    pack: &LoadedDataPack,
+    pack: LoadedDataPack,
     summary: DataPackSummary,
 ) {
     send_msg(
@@ -351,10 +240,114 @@ fn log_pack_loaded(
         tx,
         ctx,
         WorkerMsg::PackLoaded {
-            pack: Box::new(pack.clone()),
+            pack: Box::new(pack),
             summary,
         },
     );
+}
+
+/// Download the published data pack, reporting progress at `fraction`; failures are logged.
+fn download_channel_pack(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    channel: &ChannelManifest,
+    dest: &Path,
+    fraction: f32,
+) -> Option<LoadedDataPack> {
+    let msg = format!(
+        "Downloading data {} ({} bytes)...",
+        channel.data.version, channel.data.size
+    );
+    send_progress(tx, ctx, fraction, msg.clone());
+    send_msg(tx, ctx, WorkerMsg::Log(msg));
+    match download_data_pack(channel, dest) {
+        Ok(pack) => Some(pack),
+        Err(e) => {
+            send_msg(tx, ctx, WorkerMsg::Log(format!("Download failed: {e}")));
+            None
+        }
+    }
+}
+
+/// Validate and summarize a channel pack; failures are logged.
+fn validate_pack(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    pack: &LoadedDataPack,
+) -> Option<DataPackSummary> {
+    match DataPackSummary::from_parts(&pack.catalog, &pack.mapping, pack.news.as_ref()) {
+        Ok(summary) => Some(summary),
+        Err(e) => {
+            send_msg(tx, ctx, WorkerMsg::Log(format!("Validation error: {e}")));
+            None
+        }
+    }
+}
+
+/// Sync a pinned overlay and publish it to the UI, returning its path; failures are logged.
+/// `scale` maps sync progress into the caller's range.
+fn sync_managed_overlay(
+    tx: &Sender<WorkerMsg>,
+    ctx: &egui::Context,
+    source: TranslationSourceId,
+    language: String,
+    out_dir: &Path,
+    scale: impl Fn(f32) -> f32,
+) -> Option<PathBuf> {
+    let outcome = match sync_source_with_progress(
+        source,
+        &language,
+        out_dir,
+        None,
+        None,
+        UpstreamRevision::Pinned,
+        |frac, detail| send_progress(tx, ctx, scale(frac), detail.to_string()),
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            send_msg(
+                tx,
+                ctx,
+                WorkerMsg::Log(format!("Source sync failed ({source} [{language}]): {e}")),
+            );
+            return None;
+        }
+    };
+    let path = outcome.report.output_path;
+    let summary = outcome
+        .overlay
+        .as_ref()
+        .map(|ov| ov.describe())
+        .unwrap_or_else(|| {
+            format!(
+                "{} [{}] @ {} ({} entries)",
+                source.descriptor().name,
+                language,
+                outcome.report.upstream_ref,
+                outcome.report.entry_count
+            )
+        });
+    send_msg(
+        tx,
+        ctx,
+        WorkerMsg::Log(format!(
+            "Synced {} -> {} (SHA-256: {})",
+            summary,
+            path.display(),
+            outcome.report.output_sha256
+        )),
+    );
+    send_msg(
+        tx,
+        ctx,
+        WorkerMsg::OverlaySynced {
+            source,
+            language,
+            path: path.clone(),
+            summary,
+        },
+    );
+    Some(path)
 }
 
 /// Load the overlay and apply the patch; `scale` maps engine progress into the caller's range.
@@ -463,7 +456,7 @@ pub fn start_apply_patch(state: &mut AppState, ctx: &egui::Context) {
                 );
                 match load_and_validate_pack(&data_zip) {
                     Ok((p, summary)) => {
-                        log_pack_loaded(&tx, &ctx, &data_zip, &p, summary);
+                        log_pack_loaded(&tx, &ctx, &data_zip, p.clone(), summary);
                         p
                     }
                     Err(msg) => {
@@ -501,7 +494,7 @@ fn ensure_base_pack(
             }
             return match load_and_validate_pack(data_zip) {
                 Ok((p, summary)) => {
-                    log_pack_loaded(tx, ctx, data_zip, &p, summary);
+                    log_pack_loaded(tx, ctx, data_zip, p.clone(), summary);
                     Some(p)
                 }
                 Err(msg) => {
@@ -524,32 +517,11 @@ fn ensure_base_pack(
             );
             pack
         }
-        None => {
-            let msg = format!(
-                "Downloading data {} ({} bytes)...",
-                channel.data.version, channel.data.size
-            );
-            send_progress(tx, ctx, 0.05, msg.clone());
-            send_msg(tx, ctx, WorkerMsg::Log(msg));
-            match download_data_pack(&channel, data_zip) {
-                Ok(pack) => pack,
-                Err(e) => {
-                    send_msg(tx, ctx, WorkerMsg::Log(format!("Download failed: {e}")));
-                    return None;
-                }
-            }
-        }
+        None => download_channel_pack(tx, ctx, &channel, data_zip, 0.05)?,
     };
-    match DataPackSummary::from_parts(&pack.catalog, &pack.mapping, pack.news.as_ref()) {
-        Ok(summary) => {
-            log_pack_loaded(tx, ctx, data_zip, &pack, summary);
-            Some(pack)
-        }
-        Err(e) => {
-            send_msg(tx, ctx, WorkerMsg::Log(format!("Validation error: {e}")));
-            None
-        }
-    }
+    let summary = validate_pack(tx, ctx, &pack)?;
+    log_pack_loaded(tx, ctx, data_zip, pack.clone(), summary);
+    Some(pack)
 }
 
 enum OverlayPlan {
@@ -639,52 +611,14 @@ pub fn start_sync_and_apply(state: &mut AppState, ctx: &egui::Context) {
                     Some(p.to_path_buf())
                 } else {
                     send_progress(&tx, &ctx, 0.2, format!("Syncing {source} [{language}]..."));
-                    match sync_source_with_progress(
-                        source,
-                        &language,
-                        &out_dir,
-                        None,
-                        None,
-                        UpstreamRevision::Pinned,
-                        |frac, detail| {
-                            send_progress(&tx, &ctx, 0.2 + frac * 0.15, detail.to_string())
-                        },
-                    ) {
-                        Ok(outcome) => {
-                            let path = outcome.report.output_path.clone();
-                            let summary = outcome
-                                .overlay
-                                .as_ref()
-                                .map(|ov| ov.describe())
-                                .unwrap_or_else(|| format!("{source} [{language}]"));
-                            send_msg(
-                                &tx,
-                                &ctx,
-                                WorkerMsg::Log(format!("Synced {summary} -> {}", path.display())),
-                            );
-                            send_msg(
-                                &tx,
-                                &ctx,
-                                WorkerMsg::OverlaySynced {
-                                    source,
-                                    language,
-                                    path: path.clone(),
-                                    summary,
-                                },
-                            );
-                            Some(path)
-                        }
-                        Err(e) => {
-                            send_msg(
-                                &tx,
-                                &ctx,
-                                WorkerMsg::Log(format!(
-                                    "Source sync failed ({source} [{language}]): {e}"
-                                )),
-                            );
-                            return;
-                        }
-                    }
+                    let Some(path) =
+                        sync_managed_overlay(&tx, &ctx, source, language, &out_dir, |f| {
+                            0.2 + f * 0.15
+                        })
+                    else {
+                        return;
+                    };
+                    Some(path)
                 }
             }
         };
