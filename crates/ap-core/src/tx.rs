@@ -1,5 +1,6 @@
 use crate::error::{PatchError, Result};
 use crate::hash::{file_size_and_sha256, sha256_hex};
+use crate::hotfix::{preflight_hotfix_restore, restore_hotfix_backup, HotfixBackup, HotfixPlan};
 use crate::settings::TaaBackup;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,9 @@ pub struct InstallReceipt {
     pub prev_async_shaders: bool,
     pub async_shaders: bool,
     pub taa_backup: Option<TaaBackup>,
+    /// Kibo HUD files deployed outside the game root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotfix_backup: Option<HotfixBackup>,
     pub files: Vec<FilePatchRecord>,
 }
 
@@ -109,6 +113,8 @@ pub struct TransactionJournal {
     /// Additional previous-account TAA backup when switching `lastUid` during a re-apply.
     #[serde(default)]
     pub prior_taa_backup: Option<TaaBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotfix_backup: Option<HotfixBackup>,
     pub files: Vec<FilePatchRecord>,
 }
 
@@ -125,6 +131,7 @@ pub struct PreparedTransaction {
     pub to_restore_dropped: Vec<FilePatchRecord>,
     pub true_prev_async: bool,
     pub taa_backup: Option<TaaBackup>,
+    pub hotfix_backup: Option<HotfixBackup>,
 }
 
 /// Key under which a normalized game-relative path is deduplicated: Windows file names are
@@ -372,6 +379,7 @@ impl TransactionManager {
     /// An existing snapshot is never trusted by filename alone: a missing or corrupt one is
     /// rewritten and verified by readback.
     pub(crate) fn store_verified_backup(&self, original_bytes: &[u8]) -> Result<(String, String)> {
+        self.ensure_originals_dir()?;
         let sha = sha256_hex(original_bytes);
         let backup_name = format!("{sha}.bak");
         if self.read_verified_backup(&backup_name, &sha).is_err() {
@@ -459,12 +467,36 @@ impl TransactionManager {
     /// `TransactionJournal` BEFORE any game file or registry mutation occurs.
     pub fn begin_transaction_locked(
         &self,
+        lock: &StateLock,
+        staged: &[StagedFile],
+        prev_async_shaders: bool,
+        journal_taa_backup: Option<TaaBackup>,
+        prior_taa_backup: Option<TaaBackup>,
+        receipt_taa_backup: Option<TaaBackup>,
+    ) -> Result<PreparedTransaction> {
+        self.begin_transaction_with_hotfix_locked(
+            lock,
+            staged,
+            prev_async_shaders,
+            journal_taa_backup,
+            prior_taa_backup,
+            receipt_taa_backup,
+            None,
+        )
+    }
+
+    /// `begin_transaction_locked` that also journals a hotfix change. The caller applies the plan
+    /// with `apply_hotfix_plan` in Phase 2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_transaction_with_hotfix_locked(
+        &self,
         _lock: &StateLock,
         staged: &[StagedFile],
         prev_async_shaders: bool,
         journal_taa_backup: Option<TaaBackup>,
         prior_taa_backup: Option<TaaBackup>,
         receipt_taa_backup: Option<TaaBackup>,
+        hotfix: Option<&HotfixPlan>,
     ) -> Result<PreparedTransaction> {
         if self.has_interrupted_transaction() {
             return Err(PatchError::Recovery(
@@ -479,6 +511,16 @@ impl TransactionManager {
         }
 
         let prior_receipt = self.load_receipt()?;
+        if hotfix.is_none()
+            && prior_receipt
+                .as_ref()
+                .is_some_and(|r| r.hotfix_backup.is_some())
+        {
+            // Finalizing would drop the only record of the deployed hotfix files.
+            return Err(PatchError::Recovery(
+                "installed Kibo HUD files are not covered by this transaction".into(),
+            ));
+        }
         let mut prior_by_path: HashMap<String, FilePatchRecord> = HashMap::new();
         for f in prior_receipt.iter().flat_map(|r| &r.files) {
             if prior_by_path
@@ -637,6 +679,7 @@ impl TransactionManager {
             prev_async_shaders: Some(true_prev_async),
             taa_backup: journal_taa_backup,
             prior_taa_backup,
+            hotfix_backup: hotfix.map(|p| p.journal_backup().clone()),
             files: journal_files,
         };
         write_atomic(&self.journal_path(), &serde_json::to_vec_pretty(&journal)?)?;
@@ -646,6 +689,7 @@ impl TransactionManager {
             to_restore_dropped,
             true_prev_async,
             taa_backup: receipt_taa_backup,
+            hotfix_backup: hotfix.and_then(|p| p.receipt_backup().cloned()),
         })
     }
 
@@ -700,6 +744,7 @@ impl TransactionManager {
             prev_async_shaders: prep.true_prev_async,
             async_shaders: meta.async_shaders,
             taa_backup: prep.taa_backup,
+            hotfix_backup: prep.hotfix_backup,
             files: prep.records,
         };
         write_atomic(&self.receipt_path(), &serde_json::to_vec_pretty(&receipt)?)?;
@@ -751,8 +796,9 @@ impl TransactionManager {
         )
     }
 
-    /// Restore all files recorded in `gameplay-installed.json` under an active `StateLock`,
-    /// retaining the receipt until the caller calls `finalize_restore_locked` after settings restore.
+    /// Restore all files recorded in `gameplay-installed.json`, including deployed Kibo HUD files,
+    /// under an active `StateLock`, retaining the receipt until the caller calls
+    /// `finalize_restore_locked` after settings restore.
     pub fn restore_files_locked(&self, _lock: &StateLock) -> Result<(usize, InstallReceipt)> {
         if self.has_interrupted_transaction() {
             return Err(PatchError::Recovery(
@@ -767,7 +813,8 @@ impl TransactionManager {
         let receipt = self
             .load_receipt()?
             .ok_or_else(|| PatchError::Recovery("No installed patch receipt found".into()))?;
-        let restored = self.restore_file_list(&receipt.files, true)?;
+        let restored =
+            self.restore_files_and_hotfix(&receipt.files, true, receipt.hotfix_backup.as_ref())?;
         Ok((restored, receipt))
     }
 
@@ -787,8 +834,9 @@ impl TransactionManager {
         Ok((restored, receipt))
     }
 
-    /// Recover all files listed in `gameplay-transaction.json` under an active `StateLock`,
-    /// retaining journal and receipt until `finalize_recover_locked` after settings recovery.
+    /// Recover all files listed in `gameplay-transaction.json`, including deployed Kibo HUD files,
+    /// under an active `StateLock`, retaining journal and receipt until `finalize_recover_locked`
+    /// after settings recovery.
     pub fn recover_files_locked(
         &self,
         _lock: &StateLock,
@@ -797,8 +845,27 @@ impl TransactionManager {
             PatchError::Recovery("No interrupted transaction journal found".into())
         })?;
         let stale_receipt = self.load_receipt().ok().flatten();
-        let restored = self.restore_file_list(&journal.files, false)?;
+        let restored =
+            self.restore_files_and_hotfix(&journal.files, false, journal.hotfix_backup.as_ref())?;
         Ok((restored, journal, stale_receipt))
+    }
+
+    /// Restore game files, then the hotfix directory. The hotfix is checked first so a conflict
+    /// there leaves the game files alone too.
+    fn restore_files_and_hotfix(
+        &self,
+        files: &[FilePatchRecord],
+        is_normal_restore: bool,
+        hotfix: Option<&HotfixBackup>,
+    ) -> Result<usize> {
+        if let Some(backup) = hotfix {
+            preflight_hotfix_restore(self, backup)?;
+        }
+        let mut restored = self.restore_file_list(files, is_normal_restore)?;
+        if let Some(backup) = hotfix {
+            restored += restore_hotfix_backup(self, backup)?;
+        }
+        Ok(restored)
     }
 
     /// Remove stale receipt and WAL journal once BOTH file and settings recovery have succeeded.

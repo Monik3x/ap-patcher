@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod hash;
 pub mod health;
+pub mod hotfix;
 pub mod mmap_table;
 pub mod news;
 pub mod prefs;

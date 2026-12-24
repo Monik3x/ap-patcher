@@ -80,6 +80,7 @@ pub fn save_prefs(path: &Path, prefs: &UserPrefs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotfix::KiboHudOptions;
 
     #[test]
     fn prefs_roundtrip_and_missing_file_defaults() {
@@ -100,6 +101,12 @@ mod tests {
                 disable_taa: true,
                 mob_distance_increase: Some(40),
                 optional_features: vec!["hide_hud_uid".into()],
+                kibo_hud: KiboHudOptions {
+                    hud_range: true,
+                    hud_range_m: 9_000,
+                    debug_log: true,
+                    ..KiboHudOptions::default()
+                },
                 ..PatchOptions::default()
             },
             auto_check_updates: false,
@@ -125,6 +132,7 @@ mod tests {
         assert!(parsed.patch_options.disable_taa);
         assert!(parsed.patch_options.enable_ui_layouts);
         assert!(parsed.patch_options.enable_graphics);
+        assert_eq!(parsed.patch_options.kibo_hud, KiboHudOptions::default());
 
         let empty: UserPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, UserPrefs::default());

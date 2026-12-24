@@ -5,6 +5,7 @@ use crate::catalog::{
     TypedFieldEdit, UiLayoutPatch,
 };
 use crate::error::{PatchError, Result};
+use crate::hotfix::{hotfix_dir, HotfixBackup, HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME};
 use crate::serialized::{
     apply_full_text_camera_hook, apply_graphic_patch_in_bundle, apply_grouped_object_edits,
     decode_text_asset, encode_text_asset, find_hud_uid_text_components, hide_text_component,
@@ -141,7 +142,7 @@ pub fn bundle_targets<'a>(
             mapping
                 .full_text_camera
                 .iter()
-                .filter(|_| opts.enable_full_text)
+                .filter(|_| opts.enable_full_text || opts.kibo_hud.any_enabled())
                 .flat_map(|ft| ft.assets.iter().map(|a| (ft.package.as_str(), a.as_str()))),
         )
         .collect()
@@ -429,28 +430,39 @@ pub(super) fn patch_graphics(
     Ok((graphics_replaced, artwork_bundles))
 }
 
-pub(super) fn patch_full_text_camera(
+/// Check that the user supplied the managed helper full text needs. Kibo HUD files from an earlier
+/// apply do not count, because this apply is about to remove them.
+pub(super) fn require_full_text_helper(
+    user_cache_dir: &Path,
+    prior_hotfix: Option<&HotfixBackup>,
+) -> Result<()> {
+    let dir = hotfix_dir(user_cache_dir);
+    let supplied = |name: &str| {
+        dir.join(name).is_file() && !prior_hotfix.is_some_and(|b| b.restores_to_absent(name))
+    };
+    if !supplied(HOTFIX_ASSEMBLY_NAME) || !supplied(HOTFIX_MANIFEST_NAME) {
+        return Err(PatchError::Mod(format!(
+            "Full text requires the managed HybridCLR helper (Assembly-CSharp.dll and hotfix_manifest.xml) under {}; this clean-room patcher does not bundle managed game binaries",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Make the world camera prefab call the hotfix entry point. `feature` names the option that needs
+/// it in error messages.
+pub(super) fn hook_hotfix_camera(
     workspace: &mut BundleWorkspace<'_>,
     mapping: &PatchMapping,
     vpool: &VStringPool,
     assembly_sha256: &str,
-    user_cache_dir: &Path,
+    feature: &str,
 ) -> Result<()> {
     let ft = mapping.full_text_camera.as_ref().ok_or_else(|| {
-        PatchError::Mod("full_text enabled but mapping.full_text_camera is missing".into())
+        PatchError::Mod(format!(
+            "{feature} enabled but mapping.full_text_camera is missing"
+        ))
     })?;
-    let hotfix_dir = user_cache_dir
-        .join("CodeRes")
-        .join("HybridCLR")
-        .join("HotfixDlls");
-    let helper_dll = hotfix_dir.join("Assembly-CSharp.dll");
-    let helper_manifest = hotfix_dir.join("hotfix_manifest.xml");
-    if !helper_dll.is_file() || !helper_manifest.is_file() {
-        return Err(PatchError::Mod(format!(
-            "Full text requires the managed HybridCLR helper (Assembly-CSharp.dll and hotfix_manifest.xml) under {}; this clean-room patcher does not bundle managed game binaries",
-            hotfix_dir.display()
-        )));
-    }
     if ft.native_sha256 != assembly_sha256 {
         return Err(PatchError::ChecksumMismatch {
             target: "full_text_camera.native_sha256".into(),
@@ -465,7 +477,7 @@ pub(super) fn patch_full_text_camera(
             .ensure_bundle(&ft.package, asset, vpool)?
             .ok_or_else(|| {
                 PatchError::Mod(format!(
-                    "Full text: camera prefab '{}' not found in '{}'",
+                    "{feature}: camera prefab '{}' not found in '{}'",
                     asset, ft.package
                 ))
             })?;
@@ -489,7 +501,7 @@ pub(super) fn patch_full_text_camera(
         }
         if !hooked_in_asset {
             return Err(PatchError::Mod(format!(
-                "Full text: camera script component missing in '{asset}'"
+                "{feature}: camera script component missing in '{asset}'"
             )));
         }
     }

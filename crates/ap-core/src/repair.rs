@@ -6,6 +6,7 @@ use crate::health::{
     verify_contained_non_streaming_path, verify_contained_receipt_restore_path, DonorIndex,
     StockManifestLookup,
 };
+use crate::hotfix::{inspect_restore, restore_records, HotfixFileRecord};
 use crate::settings::{restore_taa, PrefsStore};
 use crate::tx::{
     write_atomic, write_atomic_with_pre_replace_check, FilePatchRecord, InstallReceipt, StateLock,
@@ -748,6 +749,8 @@ enum ReceiptCleanupAction<'a> {
 struct PlannedReceiptCleanup<'a> {
     report: StaleReceiptCleanupReport,
     actions: Vec<ReceiptCleanupAction<'a>>,
+    /// Kibo HUD files that still hold what the patcher wrote.
+    hotfix_records: Vec<&'a HotfixFileRecord>,
     has_receipt: bool,
 }
 
@@ -766,6 +769,7 @@ fn plan_stale_receipt_cleanup<'a>(
         return Ok(PlannedReceiptCleanup {
             report: rep,
             actions: Vec::new(),
+            hotfix_records: Vec::new(),
             has_receipt: false,
         });
     };
@@ -868,6 +872,21 @@ fn plan_stale_receipt_cleanup<'a>(
         });
     }
 
+    let mut hotfix_records = Vec::new();
+    if let Some(backup) = &receipt.hotfix_backup {
+        match inspect_restore(tx, backup, false) {
+            Ok(found) => {
+                rep.files_already_stock += found.already_stock;
+                // An original from the previous build that the update removed stays removed.
+                rep.missing_cache_skipped += found.missing.len();
+                rep.superseded_by_update
+                    .extend(found.modified.iter().map(|p| p.display().to_string()));
+                hotfix_records = found.deployed;
+            }
+            Err(e) => rep.unresolved.push(format!("Kibo HUD hotfix files ({e})")),
+        }
+    }
+
     if receipt.taa_backup.is_some() && !has_prefs_store {
         rep.unresolved.push(
             "PlayerPrefs TAA backup present in receipt but registry store is unavailable".into(),
@@ -877,6 +896,7 @@ fn plan_stale_receipt_cleanup<'a>(
     Ok(PlannedReceiptCleanup {
         report: rep,
         actions,
+        hotfix_records,
         has_receipt: true,
     })
 }
@@ -902,7 +922,7 @@ fn execute_stale_receipt_cleanup<S: PrefsStore>(
     }
 
     if dry_run {
-        rep.files_restored = plan.actions.len();
+        rep.files_restored = plan.actions.len() + plan.hotfix_records.len();
         rep.taa_restored = receipt.taa_backup.is_some();
         rep.retired = true;
         return Ok(rep);
@@ -963,6 +983,10 @@ fn execute_stale_receipt_cleanup<S: PrefsStore>(
                 rep.files_restored += 1;
             }
         }
+    }
+
+    if let Some(backup) = &receipt.hotfix_backup {
+        rep.files_restored += restore_records(tx, backup, &plan.hotfix_records)?;
     }
 
     if let Some(taa_bak) = &receipt.taa_backup {
@@ -1534,6 +1558,106 @@ mod tests {
             pack_path.is_file(),
             "rejected retire-stale-receipt must not purge cache files first"
         );
+    }
+
+    #[test]
+    fn retiring_a_stale_receipt_removes_kibo_hud_files() {
+        use crate::hotfix::{
+            apply_hotfix_plan, hotfix_dir, prepare_hotfix_plan, KiboHudOptions, HOTFIX_ASSEMBLY,
+            HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME, KIBO_HUD_CONFIG_NAME,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("AZUPRO_JP");
+        let state = game.join(".ap-patcher-state");
+        let cache = dir.path().join("cache");
+        let hotfix = hotfix_dir(&cache);
+        fs::create_dir_all(game.join("AzurPromiliaJP_Data")).unwrap();
+        fs::write(game.join("GameAssembly.dll"), b"ASM_V1").unwrap();
+        fs::create_dir_all(&hotfix).unwrap();
+        fs::write(hotfix.join(HOTFIX_ASSEMBLY_NAME), b"USER_DLL").unwrap();
+
+        let tx = TransactionManager::new(&game, &state);
+        let lock = tx.acquire_lock().unwrap();
+        let options = KiboHudOptions {
+            egg_hud: true,
+            ..KiboHudOptions::default()
+        };
+        let plan = prepare_hotfix_plan(&tx, &cache, &options, None)
+            .unwrap()
+            .unwrap();
+        let prep = tx
+            .begin_transaction_with_hotfix_locked(&lock, &[], false, None, None, None, Some(&plan))
+            .unwrap();
+        apply_hotfix_plan(&tx, &plan).unwrap();
+        tx.finalize_transaction_locked(
+            &lock,
+            prep,
+            ReceiptMetadata {
+                language: "en",
+                source: None,
+                data_revision: "rev",
+                catalog_sha256: "c",
+                mapping_sha256: "m",
+                build_identity: ReceiptBuildIdentity {
+                    assembly_sha256: Some(sha256_hex(b"ASM_V1")),
+                    ..Default::default()
+                },
+                ..ReceiptMetadata::default()
+            },
+        )
+        .unwrap();
+        // A transaction that does not know about the hotfix must not drop its record.
+        assert!(tx
+            .begin_transaction_locked(&lock, &[], false, None, None, None)
+            .is_err());
+        drop(lock);
+
+        // The game updates and ships its own hotfix manifest.
+        fs::write(game.join("GameAssembly.dll"), b"ASM_V2").unwrap();
+        fs::write(hotfix.join(HOTFIX_MANIFEST_NAME), b"NEW_GAME_MANIFEST").unwrap();
+        let retire = |dry_run| {
+            let options = CacheRepairOptions {
+                retire_stale_receipt: true,
+                dry_run,
+                ..Default::default()
+            };
+            repair_cache_with_prefs::<MemoryPrefsStore>(&game, &state, options, None)
+                .unwrap()
+                .receipt_cleanup
+        };
+
+        // A damaged backup keeps the receipt and every file.
+        let saved = tx
+            .originals_dir()
+            .join(format!("{}.bak", sha256_hex(b"USER_DLL")));
+        fs::write(&saved, b"CORRUPT").unwrap();
+        let blocked = retire(false);
+        assert!(!blocked.retired && blocked.unresolved.len() == 1);
+        assert!(hotfix.join(KIBO_HUD_CONFIG_NAME).is_file());
+        fs::write(&saved, b"USER_DLL").unwrap();
+
+        let dry = retire(true);
+        assert_eq!(dry.files_restored, 3);
+        assert_eq!(
+            fs::read(hotfix.join(HOTFIX_ASSEMBLY_NAME)).unwrap(),
+            HOTFIX_ASSEMBLY
+        );
+
+        let done = retire(false);
+        assert!(done.retired);
+        assert_eq!(done.files_restored, 3);
+        assert_eq!(done.superseded_by_update.len(), 1);
+        assert_eq!(
+            fs::read(hotfix.join(HOTFIX_ASSEMBLY_NAME)).unwrap(),
+            b"USER_DLL"
+        );
+        assert_eq!(
+            fs::read(hotfix.join(HOTFIX_MANIFEST_NAME)).unwrap(),
+            b"NEW_GAME_MANIFEST"
+        );
+        assert!(!hotfix.join(KIBO_HUD_CONFIG_NAME).exists());
+        assert!(!hotfix.join(crate::hotfix::KIBO_HUD_ASSEMBLY_NAME).exists());
+        assert!(tx.load_receipt().unwrap().is_none());
     }
 
     #[test]

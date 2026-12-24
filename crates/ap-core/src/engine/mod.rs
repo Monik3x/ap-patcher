@@ -9,6 +9,7 @@ use crate::codec::{decode_protected_metadata, extract_game_keys, GameKeys};
 use crate::error::{PatchError, Result};
 use crate::hash::{file_size_and_sha256, sha256_hex};
 use crate::health::{inspect_install_health, HealthCheckOptions, InstallHealthReport};
+use crate::hotfix::{apply_hotfix_plan, prepare_hotfix_plan, KiboHudOptions};
 use crate::news::NewsApplyOutcome;
 use crate::repair::{
     has_interrupted_cache_repair, recover_interrupted_cache_repair_locked, repair_cache_with_prefs,
@@ -28,8 +29,8 @@ use crate::yooasset::{
 use baseline::BundleWorkspace;
 pub use bundles::bundle_targets;
 use bundles::{
-    patch_full_text_camera, patch_graphics, patch_packed_csvs, patch_static_ui,
-    patch_ui_layouts_and_optional_mods,
+    hook_hotfix_camera, patch_graphics, patch_packed_csvs, patch_static_ui,
+    patch_ui_layouts_and_optional_mods, require_full_text_helper,
 };
 use repack::{
     apply_news_cache, plan_taa_backups, stage_boot_config, stage_dirty_bundles_and_manifests,
@@ -53,6 +54,8 @@ pub struct PatchOptions {
     pub mob_distance_increase: Option<u16>,
     /// Declarative optional mod features from `mapping.json` (see `catalog::KNOWN_MOD_FEATURES`).
     pub optional_features: Vec<String>,
+    /// Kibo HUD mods deployed as a HybridCLR hotfix. Cannot be combined with `enable_full_text`.
+    pub kibo_hud: KiboHudOptions,
 }
 
 impl Default for PatchOptions {
@@ -66,6 +69,7 @@ impl Default for PatchOptions {
             disable_taa: false,
             mob_distance_increase: None,
             optional_features: Vec::new(),
+            kibo_hud: KiboHudOptions::default(),
         }
     }
 }
@@ -277,6 +281,8 @@ pub struct ApplyReport {
     pub optional_mod_fields_patched: usize,
     pub graphics_replaced: usize,
     pub full_text_hooked: bool,
+    #[serde(default)]
+    pub kibo_hud_deployed: bool,
     pub mob_distance_value: Option<i32>,
     pub taa_disabled: bool,
     pub news: NewsApplyOutcome,
@@ -532,6 +538,14 @@ impl PatchEngine {
             ));
         }
 
+        opts.kibo_hud.validate()?;
+        if opts.enable_full_text && opts.kibo_hud.any_enabled() {
+            return Err(PatchError::Mod(
+                "full text and the Kibo HUD mods both need the game's single HybridCLR hotfix slot; enable only one of them"
+                    .into(),
+            ));
+        }
+
         // Validate every requested optional mod feature up front against `mapping.optional_mods` (current scope).
         let available_features: BTreeSet<&str> = pack
             .mapping
@@ -647,19 +661,27 @@ impl PatchEngine {
             artwork_bundles = bundles;
         }
 
-        let full_text_hooked = if opts.enable_full_text {
-            let user_cache = self.resolved_user_cache_dir()?;
-            patch_full_text_camera(
+        let prior_hotfix = prior_receipt
+            .as_ref()
+            .and_then(|r| r.hotfix_backup.as_ref());
+        let full_text_hooked = opts.enable_full_text;
+        let kibo_hud_deployed = opts.kibo_hud.any_enabled();
+        if full_text_hooked {
+            require_full_text_helper(&self.resolved_user_cache_dir()?, prior_hotfix)?;
+        }
+        if full_text_hooked || kibo_hud_deployed {
+            hook_hotfix_camera(
                 &mut workspace,
                 &pack.mapping,
                 &vpool,
                 &assembly_sha256,
-                &user_cache,
+                if full_text_hooked {
+                    "Full text"
+                } else {
+                    "Kibo HUD"
+                },
             )?;
-            true
-        } else {
-            false
-        };
+        }
 
         // 4. Rebuild dirty UnityFS bundles and stage packs/manifests.
         let patched_slices = stage_dirty_bundles_and_manifests(
@@ -682,7 +704,20 @@ impl PatchEngine {
             &keys.prefs_xor_key,
         )?;
 
-        // 6. Phase 1: Persist WAL journal (files + boot.config + TAA backups) BEFORE any mutation.
+        // 5b. Plan the Kibo HUD deployment, or its removal when a prior apply installed it.
+        let hotfix_plan = if kibo_hud_deployed || prior_hotfix.is_some() {
+            prepare_hotfix_plan(
+                &tx,
+                &self.resolved_user_cache_dir()?,
+                &opts.kibo_hud,
+                prior_hotfix,
+            )?
+        } else {
+            None
+        };
+
+        // 6. Phase 1: Persist WAL journal (files + boot.config + TAA + hotfix backups) BEFORE any
+        // mutation.
         report_progress(
             0.92,
             &format!(
@@ -690,21 +725,26 @@ impl PatchEngine {
                 staged.len()
             ),
         );
-        let prep = tx.begin_transaction_locked(
+        let prep = tx.begin_transaction_with_hotfix_locked(
             &lock,
             &staged,
             prev_async_shaders,
             taa_plan.journal_backup.clone(),
             taa_plan.switched_prior_backup.clone(),
             taa_plan.receipt_backup,
+            hotfix_plan.as_ref(),
         )?;
 
-        // 7. Phase 2: Apply all staged files (including boot.config) and TAA mutations under the lock.
+        // 7. Phase 2: Apply all staged files (including boot.config), hotfix files, and TAA
+        // mutations under the lock.
         report_progress(
             0.95,
             &format!("Committing {} patched file(s) atomically...", staged.len()),
         );
         tx.apply_files_locked(&lock, &prep, &staged)?;
+        if let Some(plan) = &hotfix_plan {
+            apply_hotfix_plan(&tx, plan)?;
+        }
 
         let taa_disabled = if opts.disable_taa {
             let store = prefs.as_deref_mut().unwrap();
@@ -727,6 +767,7 @@ impl PatchEngine {
         if full_text_hooked {
             active_mods.push("full_text_camera_hook".into());
         }
+        active_mods.extend(opts.kibo_hud.active_mod_names());
         if opts.async_shaders {
             active_mods.push("async_shaders".into());
         }
@@ -784,6 +825,7 @@ impl PatchEngine {
             optional_mod_fields_patched: ui_and_mods.optional_mod_fields_patched,
             graphics_replaced,
             full_text_hooked,
+            kibo_hud_deployed,
             mob_distance_value: tables_out.mob_distance_value,
             taa_disabled,
             news,
@@ -808,8 +850,8 @@ impl PatchEngine {
         self.restore_with_prefs(none_store)
     }
 
-    /// Restore all files (including `boot.config`) and TAA settings under a single lock,
-    /// retaining the receipt until BOTH succeed.
+    /// Restore all files (including `boot.config` and Kibo HUD files) and TAA settings under a
+    /// single lock, retaining the receipt until BOTH succeed.
     pub fn restore_with_prefs<S: PrefsStore>(&self, prefs: Option<&mut S>) -> Result<usize> {
         let tx = self.tx();
         let lock = tx.acquire_lock()?;
@@ -901,8 +943,8 @@ impl PatchEngine {
         self.recover_with_prefs(none_store)
     }
 
-    /// Recover interrupted files (including `boot.config`) and TAA settings under a single lock,
-    /// retaining journal/receipt until BOTH file and settings recovery succeed.
+    /// Recover interrupted files (including `boot.config` and Kibo HUD files) and TAA settings
+    /// under a single lock, retaining journal/receipt until BOTH file and settings recovery succeed.
     /// If no apply WAL exists but an interrupted cache-repair journal exists, rolls back only the
     /// cache repair journal without touching `gameplay-installed.json` or TAA backups.
     pub fn recover_with_prefs<S: PrefsStore>(&self, mut prefs: Option<&mut S>) -> Result<usize> {

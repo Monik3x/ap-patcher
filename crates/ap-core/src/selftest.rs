@@ -9,9 +9,13 @@ use crate::codec::{
     CODEPHIL_MAGIC, IL2CPP_METADATA_SANITY, PROTECTED_METADATA_MAGIC,
 };
 use crate::engine::{ApplyReport, PatchEngine, PatchOptions};
-use crate::error::Result;
+use crate::error::{PatchError, Result};
 use crate::hash::{
     crc32, gameplay_context_key, md5_hex, playerprefs_reg_key, sha256_hex, static_ui_catalog_key,
+};
+use crate::hotfix::{
+    KiboHudOptions, HOTFIX_ASSEMBLY, HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME,
+    HOTFIX_MANIFEST_XML, KIBO_HUD_ASSEMBLY, KIBO_HUD_ASSEMBLY_NAME, KIBO_HUD_CONFIG_NAME,
 };
 use crate::mmap_table::{
     build_lrgb_2col_table, build_lrgb_3col_const_table, build_table_data_bytes, MOB_FLY_PROFILES,
@@ -44,6 +48,7 @@ pub struct SelfTestReport {
     pub files_restored: usize,
     pub byte_exact_restore_verified: bool,
     pub interrupted_recovery_verified: bool,
+    pub kibo_hud_verified: bool,
 }
 
 /// Build a minimal valid PE32+ DLL containing an x86-64 metadata decoder stub using `div r11d`
@@ -1101,6 +1106,7 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         disable_taa: true,
         mob_distance_increase: Some(120),
         optional_features: vec!["no_camera_fade".into(), "disable_camera_smoothing".into()],
+        kibo_hud: KiboHudOptions::default(),
     };
     let apply_report = engine.apply_with_prefs_overlay_and_progress(
         &pack,
@@ -1164,6 +1170,7 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         disable_taa: false,
         mob_distance_increase: None,
         optional_features: vec!["no_camera_fade".into()],
+        kibo_hud: KiboHudOptions::default(),
     };
     let reapply_report = engine.apply_with_prefs_overlay_and_progress(
         &pack,
@@ -1206,6 +1213,7 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         prev_async_shaders: Some(receipt.prev_async_shaders),
         taa_backup: receipt.taa_backup.clone(),
         prior_taa_backup: None,
+        hotfix_backup: None,
         files: receipt.files,
     };
     fs::write(
@@ -1226,6 +1234,17 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         && !read_async_shaders(&data_dir.join("boot.config"))?;
     assert!(interrupted_recovery_verified);
 
+    // 10. Kibo HUD deployment next to the user's own helper files, and again without any.
+    let stock_files: Vec<(&Path, Vec<u8>)> = tracked_paths
+        .iter()
+        .map(|p| Ok((p.as_path(), fs::read(p)?)))
+        .collect::<Result<_>>()?;
+    verify_kibo_hud_cycle(&engine, &pack, &hotfix_dir, &def_pack_path, &stock_files)?;
+    fs::remove_dir_all(user_cache_dir.join("CodeRes"))?;
+    verify_kibo_hud_cycle(&engine, &pack, &hotfix_dir, &def_pack_path, &stock_files)?;
+    let kibo_hud_verified = !user_cache_dir.join("CodeRes").exists();
+    assert!(kibo_hud_verified);
+
     Ok(SelfTestReport {
         apply_report,
         reapply_report,
@@ -1234,7 +1253,136 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         files_restored,
         byte_exact_restore_verified,
         interrupted_recovery_verified,
+        kibo_hud_verified,
     })
+}
+
+/// Apply, reconfigure, disable, restore, and recover the Kibo HUD mods, ending with the game files
+/// and `hotfix_dir` exactly as they were.
+fn verify_kibo_hud_cycle(
+    engine: &PatchEngine,
+    pack: &LoadedDataPack,
+    hotfix_dir: &Path,
+    camera_pack: &Path,
+    stock_files: &[(&Path, Vec<u8>)],
+) -> Result<()> {
+    let read_hotfix = || {
+        [
+            HOTFIX_ASSEMBLY_NAME,
+            KIBO_HUD_ASSEMBLY_NAME,
+            HOTFIX_MANIFEST_NAME,
+            KIBO_HUD_CONFIG_NAME,
+        ]
+        .map(|name| fs::read(hotfix_dir.join(name)).ok())
+    };
+    let original_hotfix = read_hotfix();
+    let user_has_helper = original_hotfix[0].is_some();
+    let assert_stock = || {
+        for (path, bytes) in stock_files {
+            assert!(
+                fs::read(path).unwrap() == *bytes,
+                "{} not stock",
+                path.display()
+            );
+        }
+        assert_eq!(read_hotfix(), original_hotfix);
+    };
+    let apply = |opts: &PatchOptions| {
+        engine.apply_with_prefs_overlay_and_progress(
+            pack,
+            None,
+            opts,
+            None::<&mut MemoryPrefsStore>,
+            |_| {},
+        )
+    };
+
+    let plain = PatchOptions::default();
+    let kibo = PatchOptions {
+        kibo_hud: KiboHudOptions {
+            hud_range: true,
+            egg_hud: true,
+            ..KiboHudOptions::default()
+        },
+        ..plain.clone()
+    };
+    let full_text = PatchOptions {
+        enable_full_text: true,
+        ..plain.clone()
+    };
+
+    // Rejected options leave no trace.
+    let mut both = kibo.clone();
+    both.enable_full_text = true;
+    assert!(matches!(apply(&both), Err(PatchError::Mod(_))));
+    let mut out_of_range = kibo.clone();
+    out_of_range.kibo_hud.capture_book_range_m = 6001;
+    assert!(matches!(apply(&out_of_range), Err(PatchError::Mod(_))));
+    assert_stock();
+
+    let report = apply(&kibo)?;
+    assert!(report.kibo_hud_deployed && !report.full_text_hooked);
+    let expected_files = |opts: &PatchOptions| -> Result<_> {
+        Ok([
+            Some(HOTFIX_ASSEMBLY.to_vec()),
+            Some(KIBO_HUD_ASSEMBLY.to_vec()),
+            Some(HOTFIX_MANIFEST_XML.as_bytes().to_vec()),
+            Some(opts.kibo_hud.to_runtime_config_json()?),
+        ])
+    };
+    assert_eq!(read_hotfix(), expected_files(&kibo)?);
+    let receipt = engine.tx().load_receipt()?.unwrap();
+    assert_eq!(receipt.mods, ["kibo_hud_range", "kibo_egg_hud"]);
+    let hooked_camera = fs::read(camera_pack)?;
+
+    // Our own DLL must not pass for the helper that full text needs from the user.
+    let full_text_result = apply(&full_text);
+    if user_has_helper {
+        assert!(full_text_result?.full_text_hooked);
+        assert_eq!(read_hotfix(), original_hotfix);
+        // Both features install the same camera hook.
+        assert!(fs::read(camera_pack)? == hooked_camera);
+    } else {
+        assert!(matches!(full_text_result, Err(PatchError::Mod(_))));
+        assert_eq!(read_hotfix(), expected_files(&kibo)?);
+    }
+
+    let mut reconfigured = kibo.clone();
+    reconfigured.kibo_hud.hud_range_m = 12_000;
+    reconfigured.kibo_hud.egg_hud = false;
+    apply(&reconfigured)?;
+    assert_eq!(read_hotfix(), expected_files(&reconfigured)?);
+
+    // Disabling the mods removes them while the rest of the patch stays installed.
+    let report = apply(&plain)?;
+    assert!(!report.kibo_hud_deployed);
+    assert_eq!(read_hotfix(), original_hotfix);
+    assert!(fs::read(camera_pack)? != hooked_camera);
+    let receipt = engine.tx().load_receipt()?.unwrap();
+    assert!(receipt.hotfix_backup.is_none() && receipt.mods.is_empty());
+
+    apply(&kibo)?;
+    engine.restore_with_prefs(None::<&mut MemoryPrefsStore>)?;
+    assert_stock();
+
+    // Crash after every file was written but before the journal was cleared.
+    apply(&kibo)?;
+    let receipt = engine.tx().load_receipt()?.unwrap();
+    let journal = crate::tx::TransactionJournal {
+        schema: 1,
+        started_at: "2026-12-01T00:00:00Z".into(),
+        stage: "applying".into(),
+        prev_async_shaders: Some(receipt.prev_async_shaders),
+        taa_backup: None,
+        prior_taa_backup: None,
+        hotfix_backup: receipt.hotfix_backup,
+        files: receipt.files,
+    };
+    fs::write(engine.tx().journal_path(), serde_json::to_vec(&journal)?)?;
+    engine.recover_with_prefs(None::<&mut MemoryPrefsStore>)?;
+    assert!(engine.tx().load_receipt()?.is_none() && !engine.tx().has_interrupted_transaction());
+    assert_stock();
+    Ok(())
 }
 
 fn make_unitycn_bundle(cn: &UnityCnCipher, node_name: &str, data: Vec<u8>) -> Result<Vec<u8>> {
@@ -1307,6 +1455,7 @@ mod tests {
         assert!(report.byte_exact_restore_verified);
         assert!(report.interrupted_recovery_verified);
         assert!(report.taa_disabled_and_restored_verified);
+        assert!(report.kibo_hud_verified);
     }
 
     #[test]
@@ -1493,6 +1642,7 @@ mod tests {
             prev_async_shaders: Some(false),
             taa_backup: None,
             prior_taa_backup: None,
+            hotfix_backup: None,
             files: vec![],
         };
         fs::write(

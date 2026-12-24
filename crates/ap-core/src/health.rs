@@ -791,11 +791,110 @@ fn verify_receipt_health(
         }
     }
 
+    let mut total_files = receipt.files.len();
+    if let Some(hotfix) = &receipt.hotfix_backup {
+        if let Err(e) = crate::hotfix::check_backup(hotfix) {
+            total_files += hotfix.files.len().max(1);
+            issues.push(ReceiptFileHealth {
+                relative_path: "CodeRes/HybridCLR/HotfixDlls".into(),
+                role: "kibo_hud_hotfix".into(),
+                state: ReceiptFileState::Unreadable,
+                backup_ok: false,
+                detail: Some(e.to_string()),
+            });
+        } else {
+            total_files += hotfix.files.len();
+            for rec in &hotfix.files {
+                let backup_ok = if rec.originally_absent {
+                    true
+                } else {
+                    backup_digests
+                        .entry(rec.backup_name.clone())
+                        .or_insert_with(|| {
+                            tx.resolve_backup_path(&rec.backup_name)
+                                .ok()
+                                .and_then(|bak_path| file_size_and_sha256(&bak_path).ok())
+                                .map(|(_, sha)| sha)
+                        })
+                        .as_deref()
+                        == Some(rec.original_sha256.as_str())
+                };
+                if !backup_ok {
+                    backup_errors += 1;
+                }
+
+                let full = hotfix.hotfix_dir.join(&rec.name);
+                let (state, detail) = match fs::symlink_metadata(&full) {
+                    Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_file() => {
+                        match file_size_and_sha256(&full) {
+                            Ok((_, sha)) => {
+                                if sha == rec.patched_sha256 {
+                                    matched_patched += 1;
+                                    (ReceiptFileState::MatchesPatched, None)
+                                } else if !rec.originally_absent && sha == rec.original_sha256 {
+                                    matched_original += 1;
+                                    (ReceiptFileState::MatchesOriginal, None)
+                                } else {
+                                    modified_externally += 1;
+                                    (
+                                        ReceiptFileState::ModifiedExternally,
+                                        Some(format!(
+                                            "on-disk SHA-256 {} differs from receipt",
+                                            &sha[..12]
+                                        )),
+                                    )
+                                }
+                            }
+                            Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+                        }
+                    }
+                    Ok(_) => (
+                        ReceiptFileState::Unreadable,
+                        Some("hotfix target is a link or not a regular file".into()),
+                    ),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        if rec.originally_absent {
+                            matched_original += 1;
+                            (
+                                ReceiptFileState::MatchesOriginal,
+                                Some("deployed hotfix file is missing on disk".into()),
+                            )
+                        } else {
+                            missing_shipped_files += 1;
+                            (
+                                ReceiptFileState::MissingShippedFile,
+                                Some("hotfix file missing on disk".into()),
+                            )
+                        }
+                    }
+                    Err(e) => (ReceiptFileState::Unreadable, Some(e.to_string())),
+                };
+
+                if state != ReceiptFileState::MatchesPatched || !backup_ok {
+                    issues.push(ReceiptFileHealth {
+                        relative_path: format!("CodeRes/HybridCLR/HotfixDlls/{}", rec.name),
+                        role: "kibo_hud_hotfix".into(),
+                        state,
+                        backup_ok,
+                        detail: if !backup_ok {
+                            Some(format!(
+                                "backup snapshot '{}' is missing or failed SHA-256 verification",
+                                rec.backup_name
+                            ))
+                        } else {
+                            detail
+                        },
+                    });
+                }
+            }
+        }
+    }
+
     ReceiptHealthReport {
         source: receipt.source.clone().unwrap_or_else(|| "lani27".into()),
         language: receipt.language.clone(),
         data_revision: receipt.data_revision.clone(),
-        total_files: receipt.files.len(),
+        total_files,
         matched_patched,
         matched_original,
         missing_cache_files,
