@@ -9,7 +9,10 @@ use crate::codec::{decode_protected_metadata, extract_game_keys, GameKeys};
 use crate::error::{PatchError, Result};
 use crate::hash::{file_size_and_sha256, sha256_hex};
 use crate::health::{inspect_install_health, HealthCheckOptions, InstallHealthReport};
-use crate::hotfix::{apply_hotfix_plan, prepare_hotfix_plan, KiboHudOptions};
+use crate::hotfix::{
+    apply_hotfix_plan, hotfix_dir, prepare_hotfix_plan, KiboHudOptions, HOTFIX_ASSEMBLY_NAME,
+    HOTFIX_MANIFEST_NAME, KIBO_HUD_ASSEMBLY_NAME, KIBO_HUD_CONFIG_NAME,
+};
 use crate::news::NewsApplyOutcome;
 use crate::repair::{
     has_interrupted_cache_repair, recover_interrupted_cache_repair_locked, repair_cache_with_prefs,
@@ -303,6 +306,14 @@ pub struct InstallFingerprint(Vec<(PathBuf, Option<FileStamp>)>);
 /// Length and modification time; `None` for a path that does not exist.
 type FileStamp = (u64, Option<std::time::SystemTime>);
 
+/// Files a Kibo HUD deployment writes to `HotfixDlls/`.
+const HOTFIX_FILE_NAMES: [&str; 4] = [
+    HOTFIX_ASSEMBLY_NAME,
+    KIBO_HUD_ASSEMBLY_NAME,
+    HOTFIX_MANIFEST_NAME,
+    KIBO_HUD_CONFIG_NAME,
+];
+
 pub struct PatchEngine {
     pub game_root: PathBuf,
     pub state_dir: PathBuf,
@@ -345,6 +356,7 @@ impl PatchEngine {
     /// result depends on, read without hashing. A launcher update rewrites `GameAssembly.dll` and
     /// `manifest.json`; an in-game update adds manifests under `ManifestFiles/` and moves
     /// downloads from `TempFiles/` into `BundleFiles/`, which changes those directories' mtimes.
+    /// The deployed Kibo HUD files live outside the game folder, in the user cache's `HotfixDlls/`.
     pub fn install_fingerprint(&self) -> InstallFingerprint {
         let data_dir = self.data_dir();
         let mut paths = vec![
@@ -363,6 +375,13 @@ impl PatchEngine {
                 paths.push(cache.join("TempFiles").join(part));
             }
             paths.push(cache);
+        }
+        if let Ok(user_cache) = self.resolved_user_cache_dir() {
+            let dir = hotfix_dir(&user_cache);
+            for name in HOTFIX_FILE_NAMES {
+                paths.push(dir.join(name));
+            }
+            paths.push(dir);
         }
         InstallFingerprint(
             paths
@@ -725,7 +744,7 @@ impl PatchEngine {
                 staged.len()
             ),
         );
-        let prep = tx.begin_transaction_with_hotfix_locked(
+        let prep = tx.begin_transaction_locked(
             &lock,
             &staged,
             prev_async_shaders,
@@ -997,7 +1016,8 @@ mod tests {
         let root = tmp.path().join("game");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("GameAssembly.dll"), b"asm-v1").unwrap();
-        let engine = PatchEngine::new(&root, tmp.path().join("state"));
+        let engine = PatchEngine::new(&root, tmp.path().join("state"))
+            .with_user_cache_dir(tmp.path().join("cache"));
 
         let before = engine.install_fingerprint();
         assert_eq!(before, engine.install_fingerprint());
@@ -1027,6 +1047,48 @@ mod tests {
         assert_ne!(updated, part_started);
         fs::write(&part, b"chunk-1-and-chunk-2").unwrap();
         assert_ne!(part_started, engine.install_fingerprint());
+    }
+
+    #[test]
+    fn install_fingerprint_watches_deployed_hotfix_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let engine = PatchEngine::new(tmp.path().join("game"), tmp.path().join("state"))
+            .with_user_cache_dir(&cache);
+        let absent = engine.install_fingerprint();
+        assert_eq!(absent, engine.install_fingerprint());
+
+        let dir = hotfix_dir(&cache);
+        fs::create_dir_all(&dir).unwrap();
+        assert_ne!(absent, engine.install_fingerprint());
+
+        for name in [
+            "Assembly-CSharp.dll",
+            "ApPatcher.KiboHud.dll",
+            "hotfix_manifest.xml",
+            "ap-kibo-hud.json",
+        ] {
+            let file = dir.join(name);
+            let before = engine.install_fingerprint();
+            fs::write(&file, b"v1").unwrap();
+            let created = engine.install_fingerprint();
+            assert_ne!(before, created, "{name} created");
+
+            // Different lengths, so the result does not depend on the clock resolution.
+            fs::write(&file, b"v2-longer").unwrap();
+            let edited = engine.install_fingerprint();
+            assert_ne!(created, edited, "{name} edited");
+
+            // Unrelated user cache files are ignored.
+            let unrelated = cache.join("Player.log");
+            fs::write(&unrelated, name).unwrap();
+            assert_eq!(edited, engine.install_fingerprint());
+            fs::remove_file(&unrelated).unwrap();
+            assert_eq!(edited, engine.install_fingerprint());
+
+            fs::remove_file(&file).unwrap();
+            assert_ne!(edited, engine.install_fingerprint(), "{name} removed");
+        }
     }
 
     #[test]

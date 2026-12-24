@@ -1127,6 +1127,7 @@ mod tests {
                 Some(taa_bak.clone()),
                 None,
                 Some(taa_bak),
+                None,
             )
             .unwrap();
         tx.apply_files_locked(&lock, &prep, &staged).unwrap();
@@ -1509,7 +1510,7 @@ mod tests {
             new_bytes: pack_patched.to_vec(),
         }];
         let prep = tx
-            .begin_transaction_locked(&lock, &staged, false, None, None, None)
+            .begin_transaction_locked(&lock, &staged, false, None, None, None, None)
             .unwrap();
         tx.apply_files_locked(&lock, &prep, &staged).unwrap();
         let mut vers = BTreeMap::new();
@@ -1586,7 +1587,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let prep = tx
-            .begin_transaction_with_hotfix_locked(&lock, &[], false, None, None, None, Some(&plan))
+            .begin_transaction_locked(&lock, &[], false, None, None, None, Some(&plan))
             .unwrap();
         apply_hotfix_plan(&tx, &plan).unwrap();
         tx.finalize_transaction_locked(
@@ -1608,7 +1609,7 @@ mod tests {
         .unwrap();
         // A transaction that does not know about the hotfix must not drop its record.
         assert!(tx
-            .begin_transaction_locked(&lock, &[], false, None, None, None)
+            .begin_transaction_locked(&lock, &[], false, None, None, None, None)
             .is_err());
         drop(lock);
 
@@ -1697,7 +1698,7 @@ mod tests {
             new_bytes: sa_patched.to_vec(),
         }];
         let prep = tx
-            .begin_transaction_locked(&lock, &staged, false, None, None, None)
+            .begin_transaction_locked(&lock, &staged, false, None, None, None, None)
             .unwrap();
         tx.apply_files_locked(&lock, &prep, &staged).unwrap();
         let mut vers_20 = BTreeMap::new();

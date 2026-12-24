@@ -464,31 +464,10 @@ impl TransactionManager {
     /// Phase 1 (under an active `StateLock`): snapshot any newly touched originals (verifying any
     /// reused backup snapshot's SHA-256 BEFORE replacing the target), record each file's verified
     /// `pre_tx_sha256` alongside `original_sha256` and `patched_sha256`, and persist the WAL
-    /// `TransactionJournal` BEFORE any game file or registry mutation occurs.
-    pub fn begin_transaction_locked(
-        &self,
-        lock: &StateLock,
-        staged: &[StagedFile],
-        prev_async_shaders: bool,
-        journal_taa_backup: Option<TaaBackup>,
-        prior_taa_backup: Option<TaaBackup>,
-        receipt_taa_backup: Option<TaaBackup>,
-    ) -> Result<PreparedTransaction> {
-        self.begin_transaction_with_hotfix_locked(
-            lock,
-            staged,
-            prev_async_shaders,
-            journal_taa_backup,
-            prior_taa_backup,
-            receipt_taa_backup,
-            None,
-        )
-    }
-
-    /// `begin_transaction_locked` that also journals a hotfix change. The caller applies the plan
-    /// with `apply_hotfix_plan` in Phase 2.
+    /// `TransactionJournal` BEFORE any game file or registry mutation occurs. A `hotfix` plan is only
+    /// journaled here; the caller applies it with `apply_hotfix_plan` in Phase 2.
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_transaction_with_hotfix_locked(
+    pub fn begin_transaction_locked(
         &self,
         _lock: &StateLock,
         staged: &[StagedFile],
@@ -777,6 +756,7 @@ impl TransactionManager {
             taa_backup.clone(),
             None,
             taa_backup,
+            None,
         )?;
         self.apply_files_locked(&lock, &prep, staged)?;
         self.finalize_transaction_locked(
@@ -1169,7 +1149,7 @@ mod tests {
         {
             let lock = tx.acquire_lock().unwrap();
             let _prep = tx
-                .begin_transaction_locked(&lock, &staged_b, true, None, None, None)
+                .begin_transaction_locked(&lock, &staged_b, true, None, None, None, None)
                 .unwrap();
             // Simulate hard crash AFTER replacing a.bin with REV_B_1, while b.bin and c.bin
             // STILL hold REV_A_2 and REV_A_3!
@@ -1215,7 +1195,7 @@ mod tests {
                 new_bytes: b"PATCHED_DATA".to_vec(),
             }];
             let _prep = tx
-                .begin_transaction_locked(&lock, &staged, false, None, None, None)
+                .begin_transaction_locked(&lock, &staged, false, None, None, None, None)
                 .unwrap();
             write_atomic(&f1, b"PATCHED_DATA").unwrap();
         }
