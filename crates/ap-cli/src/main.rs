@@ -189,21 +189,9 @@ fn run(cli: Cli) -> ap_core::error::Result<()> {
                 match &status.build_drift {
                     BuildDrift::Stock => {}
                     BuildDrift::Aligned => println!("Build drift:     aligned"),
-                    BuildDrift::GameUpdated {
-                        assembly_changed,
-                        changed_packages,
-                    } => {
-                        let mut parts = Vec::new();
-                        if *assembly_changed {
-                            parts.push("GameAssembly.dll changed".to_string());
-                        }
-                        for p in changed_packages {
-                            parts.push(format!(
-                                "{} {} -> {}",
-                                p.package, p.receipt_version, p.current_version
-                            ));
-                        }
-                        println!("Build drift:     GAME UPDATED ({})", parts.join(", "));
+                    BuildDrift::GameUpdated { .. } => {
+                        let summary = status.build_drift.change_summary().unwrap_or_default();
+                        println!("Build drift:     GAME UPDATED ({summary})");
                     }
                     BuildDrift::Unknown { reason } => {
                         println!("Build drift:     unknown ({reason})");
