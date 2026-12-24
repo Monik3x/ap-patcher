@@ -1,5 +1,6 @@
-//! Kibo HUD mods: options, the embedded HybridCLR hotfix assembly, and its transactional
-//! deployment into the game's `CodeRes/HybridCLR/HotfixDlls` user cache directory.
+//! Kibo HUD mods: options, the four embedded or generated HybridCLR hotfix files (two DLLs, the
+//! XML manifest, and the JSON config), and their transactional deployment into the game's
+//! `CodeRes/HybridCLR/HotfixDlls` user cache directory.
 //!
 //! These files live outside the game root, so they are tracked by their own [`HotfixBackup`] in
 //! the journal and receipt rather than as `FilePatchRecord`s.
@@ -136,7 +137,7 @@ impl KiboHudOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotfixFileRecord {
-    /// One of the three fixed hotfix file names.
+    /// One of the four fixed hotfix file names (two DLLs, the XML manifest, or the JSON config).
     pub name: String,
     /// True if the file did not exist before patching and must be removed on restore.
     #[serde(default)]
@@ -170,14 +171,29 @@ impl HotfixBackup {
             .iter()
             .any(|f| f.name == name && f.originally_absent)
     }
+
+    /// Whether restoring this backup puts back a file called `name` that differs from the deployed
+    /// one.
+    pub(crate) fn restores_other_contents(&self, name: &str) -> bool {
+        self.files.iter().any(|f| {
+            f.name == name && !f.originally_absent && f.original_sha256 != f.patched_sha256
+        })
+    }
+}
+
+/// New contents of one hotfix file.
+#[derive(Debug, Clone)]
+pub(crate) struct HotfixDeployment {
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 /// A verified hotfix change that has not touched the hotfix directory yet.
 #[derive(Debug, Clone)]
 pub struct HotfixPlan {
     backup: HotfixBackup,
-    /// New contents in `backup.files` order, or `None` to restore the backup.
-    deploy: Option<Vec<Vec<u8>>>,
+    /// New contents for every file in `backup.files`, or `None` to restore the backup.
+    deploy: Option<Vec<HotfixDeployment>>,
 }
 
 impl HotfixPlan {
@@ -196,6 +212,40 @@ pub fn hotfix_dir(user_cache_dir: &Path) -> PathBuf {
     HOTFIX_DIR_LEVELS
         .iter()
         .fold(user_cache_dir.to_path_buf(), |dir, level| dir.join(level))
+}
+
+/// Whether `bytes` is the loader shim of this or another `ap-patcher` build. Every build names the
+/// runtime assembly in a string literal, which .NET stores as UTF-16LE.
+pub(crate) fn is_ap_patcher_hotfix_shim(bytes: &[u8]) -> bool {
+    let marker: Vec<u8> = "ApPatcher.KiboHud"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    bytes == HOTFIX_ASSEMBLY || bytes.windows(marker.len()).any(|w| w == marker)
+}
+
+/// Names of the files in `dir` that some `ap-patcher` build deployed. The manifest has no marker of
+/// its own, so it only counts next to our shim.
+pub(crate) fn find_kibo_hud_files(dir: &Path) -> Result<Vec<&'static str>> {
+    let read = |name: &str| -> Result<Option<Vec<u8>>> {
+        let path = dir.join(name);
+        Ok(if path.is_file() {
+            Some(fs::read(path)?)
+        } else {
+            None
+        })
+    };
+    let mut found: Vec<&'static str> = [KIBO_HUD_CONFIG_NAME, KIBO_HUD_ASSEMBLY_NAME]
+        .into_iter()
+        .filter(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+        .collect();
+    if read(HOTFIX_ASSEMBLY_NAME)?.is_some_and(|b| is_ap_patcher_hotfix_shim(&b)) {
+        found.push(HOTFIX_ASSEMBLY_NAME);
+        if read(HOTFIX_MANIFEST_NAME)?.is_some_and(|b| b == HOTFIX_MANIFEST_XML.as_bytes()) {
+            found.push(HOTFIX_MANIFEST_NAME);
+        }
+    }
+    Ok(found)
 }
 
 /// Inspect the hotfix directory and back up any file about to be replaced, without modifying the
@@ -226,6 +276,17 @@ pub fn prepare_hotfix_plan(
                 "Kibo HUD files are installed in '{}', not '{}'; restore before applying again",
                 prior.hotfix_dir.display(),
                 dir.display()
+            )));
+        }
+    } else {
+        // Another install sharing this user cache may own these files and hold the only backup of
+        // what they replaced, so neither adopt them nor back them up as originals.
+        let found = find_kibo_hud_files(&dir)?;
+        if !found.is_empty() {
+            return Err(PatchError::Recovery(format!(
+                "'{}' already contains ap-patcher Kibo HUD files that this game install has no record of: {}. Restore the install that deployed them, or delete those files, then retry",
+                dir.display(),
+                found.join(", ")
             )));
         }
     }
@@ -282,7 +343,10 @@ pub fn prepare_hotfix_plan(
         record.patched_sha256 = sha256_hex(&new_bytes);
         record.patched_size = new_bytes.len() as u64;
         files.push(record);
-        deploy.push(new_bytes);
+        deploy.push(HotfixDeployment {
+            name: name.to_string(),
+            bytes: new_bytes,
+        });
     }
 
     Ok(Some(HotfixPlan {
@@ -301,11 +365,21 @@ pub fn apply_hotfix_plan(tx: &TransactionManager, plan: &HotfixPlan) -> Result<(
         restore_hotfix_backup(tx, &plan.backup)?;
         return Ok(());
     };
+    let records = &plan.backup.files;
+    let paired: Vec<_> = records
+        .iter()
+        .filter_map(|r| Some((r, deploy.iter().find(|d| d.name == r.name)?)))
+        .collect();
+    if paired.len() != records.len() || paired.len() != deploy.len() {
+        return Err(PatchError::Recovery(
+            "hotfix plan does not have exactly one backup record per deployed file".into(),
+        ));
+    }
     let dir = &plan.backup.hotfix_dir;
     check_hotfix_dir(dir)?;
     fs::create_dir_all(dir)?;
-    for (record, bytes) in plan.backup.files.iter().zip(deploy) {
-        replace_file(dir, record, bytes, &record.patched_sha256, |current| {
+    for (record, new) in paired {
+        replace_file(dir, record, &new.bytes, &record.patched_sha256, |current| {
             current == record.pre_tx_sha256.as_deref()
         })?;
     }
@@ -560,6 +634,18 @@ mod tests {
             }
         }
 
+        /// Everything in the hotfix directory, by name.
+        fn snapshot(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+            fs::read_dir(&self.dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| {
+                    let name = p.file_name().unwrap().to_str().unwrap().to_string();
+                    (name, fs::read(p).unwrap())
+                })
+                .collect()
+        }
+
         fn plan(
             &self,
             options: &KiboHudOptions,
@@ -595,6 +681,10 @@ mod tests {
             egg_hud_range_m: meters,
             ..KiboHudOptions::default()
         }
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -715,6 +805,141 @@ mod tests {
         for key in value.as_object().unwrap().keys() {
             assert!(source.contains(&format!("\"{key}\"")), "{key} not read");
         }
+
+        let defaults = KiboHudOptions::default();
+        for (field, key, default, limits) in [
+            (
+                "HudRangeMeters",
+                "hud_range_m",
+                defaults.hud_range_m,
+                HUD_RANGE_LIMITS,
+            ),
+            (
+                "CaptureBookMeters",
+                "capture_book_range_m",
+                defaults.capture_book_range_m,
+                CAPTURE_BOOK_RANGE_LIMITS,
+            ),
+            (
+                "EggHudMeters",
+                "egg_hud_range_m",
+                defaults.egg_hud_range_m,
+                EGG_HUD_RANGE_LIMITS,
+            ),
+        ] {
+            for expected in [
+                format!("int {field} = {default};"),
+                format!("Meters(values, \"{key}\", {default}, {})", limits.end()),
+                format!("Math.Max({}.0,", limits.start()),
+            ] {
+                assert!(source.contains(&expected), "Config.cs lacks `{expected}`");
+            }
+        }
+    }
+
+    #[test]
+    fn shims_of_any_build_are_recognized() {
+        let older_shim = utf16("..\0ApPatcher.KiboHud.dll\0..");
+        assert!(is_ap_patcher_hotfix_shim(HOTFIX_ASSEMBLY));
+        assert!(is_ap_patcher_hotfix_shim(&older_shim));
+        // Detecting older builds relies on the compiler emitting the name as UTF-16LE.
+        assert!(contains(HOTFIX_ASSEMBLY, &utf16("ApPatcher.KiboHud")));
+
+        assert!(!is_ap_patcher_hotfix_shim(b""));
+        assert!(!is_ap_patcher_hotfix_shim(b"USER_DLL"));
+    }
+
+    #[test]
+    fn orphaned_kibo_hud_files_are_refused_without_a_receipt() {
+        let older_shim = utf16("ApPatcher.KiboHud.dll");
+        let manifest = HOTFIX_MANIFEST_XML.as_bytes();
+        let cases: [&[(&str, &[u8])]; 5] = [
+            &[
+                (KIBO_HUD_CONFIG_NAME, b"{}"),
+                (KIBO_HUD_ASSEMBLY_NAME, KIBO_HUD_ASSEMBLY),
+                (HOTFIX_ASSEMBLY_NAME, HOTFIX_ASSEMBLY),
+                (HOTFIX_MANIFEST_NAME, manifest),
+            ],
+            &[(HOTFIX_ASSEMBLY_NAME, HOTFIX_ASSEMBLY)],
+            &[(HOTFIX_ASSEMBLY_NAME, &older_shim)],
+            &[(KIBO_HUD_ASSEMBLY_NAME, b"OLDER_RUNTIME")],
+            &[(KIBO_HUD_CONFIG_NAME, b"{}")],
+        ];
+        for files in cases {
+            let fx = Fixture::new();
+            for (name, bytes) in files {
+                fx.write(name, bytes);
+            }
+            let before = fx.snapshot();
+
+            let err = fx.plan(&egg_hud(800), None).unwrap_err();
+            assert!(matches!(err, PatchError::Recovery(_)), "{err}");
+            let message = err.to_string();
+            assert!(message.contains(&fx.dir.display().to_string()), "{message}");
+            for (name, _) in files {
+                assert!(message.contains(name), "{name} not in: {message}");
+            }
+            assert_eq!(fx.snapshot(), before);
+            assert!(!fx.tx.originals_dir().exists(), "backed up our own files");
+
+            // Following the advice in the message works.
+            for (name, _) in files {
+                fs::remove_file(fx.dir.join(name)).unwrap();
+            }
+            let backup = fx.apply(&egg_hud(800), None).unwrap();
+            assert!(backup.files.iter().all(|f| f.originally_absent));
+        }
+
+        // A manifest next to a foreign DLL is not reported as ours.
+        let fx = Fixture::new();
+        fx.write(KIBO_HUD_CONFIG_NAME, b"{}");
+        fx.write(HOTFIX_ASSEMBLY_NAME, b"USER_DLL");
+        fx.write(HOTFIX_MANIFEST_NAME, manifest);
+        assert_eq!(
+            find_kibo_hud_files(&fx.dir).unwrap(),
+            [KIBO_HUD_CONFIG_NAME]
+        );
+        assert!(fx.plan(&egg_hud(800), None).is_err());
+    }
+
+    #[test]
+    fn a_second_install_sharing_the_user_cache_leaves_the_first_restorable() {
+        let a = Fixture::new();
+        a.write(HOTFIX_ASSEMBLY_NAME, b"USER_DLL");
+        let backup = a.apply(&egg_hud(800), None).unwrap();
+        let deployed = a.snapshot();
+
+        let mut b = Fixture::new();
+        b.cache = a.cache.clone();
+        b.dir = a.dir.clone();
+        assert!(b.plan(&egg_hud(900), None).is_err());
+        assert!(b.plan(&KiboHudOptions::default(), None).unwrap().is_none());
+        assert_eq!(a.snapshot(), deployed);
+        assert!(!b.tx.originals_dir().exists());
+
+        restore_hotfix_backup(&a.tx, &backup).unwrap();
+        assert_eq!(a.snapshot().len(), 1);
+        assert_eq!(a.read(HOTFIX_ASSEMBLY_NAME).unwrap(), b"USER_DLL");
+
+        // With the first install restored, the second one can deploy.
+        let backup = b.apply(&egg_hud(900), None).unwrap();
+        restore_hotfix_backup(&b.tx, &backup).unwrap();
+        assert_eq!(b.read(HOTFIX_ASSEMBLY_NAME).unwrap(), b"USER_DLL");
+    }
+
+    #[test]
+    fn deployed_bytes_are_matched_to_records_by_name() {
+        let fx = Fixture::new();
+        let mut plan = fx.plan(&egg_hud(800), None).unwrap().unwrap();
+        let mut incomplete = plan.clone();
+        incomplete.deploy.as_mut().unwrap().pop();
+        assert!(apply_hotfix_plan(&fx.tx, &incomplete).is_err());
+        assert!(!fx.dir.exists());
+
+        plan.deploy.as_mut().unwrap().reverse();
+        apply_hotfix_plan(&fx.tx, &plan).unwrap();
+        assert_eq!(fx.read(HOTFIX_ASSEMBLY_NAME).unwrap(), HOTFIX_ASSEMBLY);
+        assert_eq!(fx.read(KIBO_HUD_ASSEMBLY_NAME).unwrap(), KIBO_HUD_ASSEMBLY);
     }
 
     #[test]

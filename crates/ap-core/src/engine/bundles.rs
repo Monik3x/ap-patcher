@@ -5,7 +5,9 @@ use crate::catalog::{
     TypedFieldEdit, UiLayoutPatch,
 };
 use crate::error::{PatchError, Result};
-use crate::hotfix::{hotfix_dir, HotfixBackup, HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME};
+use crate::hotfix::{
+    find_kibo_hud_files, hotfix_dir, HotfixBackup, HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME,
+};
 use crate::serialized::{
     apply_full_text_camera_hook, apply_graphic_patch_in_bundle, apply_grouped_object_edits,
     decode_text_asset, encode_text_asset, find_hud_uid_text_components, hide_text_component,
@@ -431,12 +433,29 @@ pub(super) fn patch_graphics(
 }
 
 /// Check that the user supplied the managed helper full text needs. Kibo HUD files from an earlier
-/// apply do not count, because this apply is about to remove them.
+/// apply do not count, because this apply is about to remove them. Kibo HUD files that would stay
+/// are refused, because our own shim is not that helper.
 pub(super) fn require_full_text_helper(
     user_cache_dir: &Path,
     prior_hotfix: Option<&HotfixBackup>,
 ) -> Result<()> {
     let dir = hotfix_dir(user_cache_dir);
+    let ours = find_kibo_hud_files(&dir)?;
+    let ours_would_stay = match prior_hotfix {
+        None => !ours.is_empty(),
+        Some(b) => {
+            ours.contains(&HOTFIX_ASSEMBLY_NAME)
+                && !b.restores_to_absent(HOTFIX_ASSEMBLY_NAME)
+                && !b.restores_other_contents(HOTFIX_ASSEMBLY_NAME)
+        }
+    };
+    if ours_would_stay {
+        return Err(PatchError::Mod(format!(
+            "Full text requires a third-party HybridCLR helper, but these files in '{}' belong to ap-patcher's own Kibo HUD: {}. Restore the install that deployed them, or delete those files, then retry --full-text",
+            dir.display(),
+            ours.join(", ")
+        )));
+    }
     let supplied = |name: &str| {
         dir.join(name).is_file() && !prior_hotfix.is_some_and(|b| b.restores_to_absent(name))
     };
@@ -664,6 +683,68 @@ mod tests {
         // Unrelated features keep their exact mapping values untouched.
         let other = normalize_optional_mod_fields("disable_motion_blur", &fields);
         assert_eq!(other[0].after, serde_json::json!(1));
+    }
+
+    #[test]
+    fn full_text_helper_must_not_be_our_own_shim() {
+        use crate::hotfix::{
+            HotfixFileRecord, HOTFIX_ASSEMBLY, HOTFIX_MANIFEST_XML, KIBO_HUD_ASSEMBLY_NAME,
+            KIBO_HUD_CONFIG_NAME,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let dir = hotfix_dir(cache);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        let error = |prior: Option<&HotfixBackup>| match require_full_text_helper(cache, prior) {
+            Err(PatchError::Mod(message)) => message,
+            other => panic!("expected a mod error, got {other:?}"),
+        };
+        let prior = |originally_absent, original: &[u8]| HotfixBackup {
+            hotfix_dir: dir.clone(),
+            created_dir_levels: 0,
+            files: vec![HotfixFileRecord {
+                name: HOTFIX_ASSEMBLY_NAME.into(),
+                originally_absent,
+                original_sha256: sha256_hex(original),
+                original_size: original.len() as u64,
+                pre_tx_sha256: None,
+                patched_sha256: sha256_hex(HOTFIX_ASSEMBLY),
+                patched_size: HOTFIX_ASSEMBLY.len() as u64,
+                backup_name: String::new(),
+            }],
+        };
+
+        write(HOTFIX_ASSEMBLY_NAME, b"USER_DLL");
+        write(HOTFIX_MANIFEST_NAME, HOTFIX_MANIFEST_XML.as_bytes());
+        require_full_text_helper(cache, None).unwrap();
+
+        // Orphaned shims of this and an older build.
+        let older_shim: Vec<u8> = "ApPatcher.KiboHud.dll"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for shim in [HOTFIX_ASSEMBLY, &older_shim] {
+            write(HOTFIX_ASSEMBLY_NAME, shim);
+            let message = error(None);
+            for expected in ["Kibo HUD", HOTFIX_ASSEMBLY_NAME, HOTFIX_MANIFEST_NAME] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(message.contains(&dir.display().to_string()), "{message}");
+        }
+
+        // With a receipt, what matters is what this apply puts back.
+        write(HOTFIX_ASSEMBLY_NAME, HOTFIX_ASSEMBLY);
+        require_full_text_helper(cache, Some(&prior(false, b"USER_DLL"))).unwrap();
+        assert!(error(Some(&prior(false, HOTFIX_ASSEMBLY))).contains("Kibo HUD"));
+        assert!(!error(Some(&prior(true, b""))).contains("Kibo HUD"));
+
+        for name in [KIBO_HUD_ASSEMBLY_NAME, KIBO_HUD_CONFIG_NAME] {
+            write(HOTFIX_ASSEMBLY_NAME, b"UNKNOWN_DLL");
+            write(name, b"LEFTOVER");
+            assert!(error(None).contains(name));
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
     }
 
     /// `inspect targets` stages fixtures from `bundle_targets`, so an apply stage must never load a
