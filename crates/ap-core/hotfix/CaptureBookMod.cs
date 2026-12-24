@@ -9,6 +9,7 @@ namespace ApPatcher.KiboHud
     {
         private const float ScanInterval = 1.2f;
         private const float DrawInterval = 1f / 30f;
+        private const float IconRetrySeconds = 2f;
         private const int GroupsPerTick = 24;
         private const int CaptureGoal = 5;
         private const string EnemyGroupUnit = "Azur.Gameplay.Units.World.WorldEnemyGroup";
@@ -71,8 +72,8 @@ namespace ApPatcher.KiboHud
 
         private sealed class GroupList
         {
-            internal object Ids;
-            internal int Count;
+            /// Copied, because the game may change its own list while the pass is running.
+            internal int[] Ids;
             internal bool Fixed;
             internal bool Random;
         }
@@ -107,6 +108,7 @@ namespace ApPatcher.KiboHud
         private List<Target> targets = new List<Target>();
         private ScanPass scan;
         private int scene;
+        private float clock;
         private float drawClock;
         private float scanClock = ScanInterval;
 
@@ -154,6 +156,7 @@ namespace ApPatcher.KiboHud
             {
                 return;
             }
+            clock += drawClock;
             scanClock += drawClock;
             drawClock = 0f;
 
@@ -219,13 +222,11 @@ namespace ApPatcher.KiboHud
             {
                 for (int source = 0; source < 2; source++)
                 {
-                    object ids = world.MapObjects(groupKinds[kind], source == 1);
-                    int count = ids == null ? 0 : Collection.Count(ids);
-                    if (count > 0)
+                    int[] ids = Collection.Ids(world.MapObjects(groupKinds[kind], source == 1));
+                    if (ids.Length > 0)
                     {
                         GroupList list = new GroupList();
                         list.Ids = ids;
-                        list.Count = count;
                         list.Fixed = kind == 0;
                         list.Random = kind == 1;
                         pass.Lists.Add(list);
@@ -245,14 +246,13 @@ namespace ApPatcher.KiboHud
                     return true;
                 }
                 GroupList list = scan.Lists[scan.List];
-                // The game may reuse and shrink a returned list between ticks.
-                if (scan.Index >= Math.Min(list.Count, Collection.Count(list.Ids)))
+                if (scan.Index >= list.Ids.Length)
                 {
                     scan.List++;
                     scan.Index = 0;
                     continue;
                 }
-                int id = Game.ToInt(Collection.At(list.Ids, scan.Index));
+                int id = list.Ids[scan.Index];
                 scan.Index++;
                 if (scan.Seen.ContainsKey(id))
                 {
@@ -508,10 +508,16 @@ namespace ApPatcher.KiboHud
                 Marker marker = overlay.Draw(target.Species.Id, x, y, text);
                 marker.SetTextColor(textColor);
                 Type loader = Ui.SpriteLoaderType;
-                if (marker.Icon == null && target.Species.Icon != null && loader != null)
+                if (marker.Icon == null && target.Species.Icon != null && loader != null
+                    && clock >= marker.IconRetryAt)
                 {
                     overlay.AttachIcon(marker, loader);
-                    Ui.LoadSprite(marker.Icon, target.Species.Icon);
+                    if (!Ui.LoadSprite(marker.Icon, target.Species.Icon))
+                    {
+                        // An image without a sprite draws as an opaque white square.
+                        marker.RemoveIcon();
+                        marker.IconRetryAt = clock + IconRetrySeconds;
+                    }
                 }
             }
             overlay.EndDraw();

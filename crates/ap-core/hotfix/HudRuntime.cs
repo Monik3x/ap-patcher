@@ -60,7 +60,7 @@ namespace ApPatcher.KiboHud
             catch (Exception error)
             {
                 started = false;
-                HudLog.Write("runtime", "start failed: " + Game.Describe(error));
+                HudLog.Error("runtime", "start failed: " + Game.Describe(error));
             }
         }
 
@@ -79,7 +79,7 @@ namespace ApPatcher.KiboHud
             }
             catch (Exception error)
             {
-                HudLog.Write("runtime", "canvas callback unavailable: " + Game.Describe(error));
+                HudLog.Error("runtime", "canvas callback unavailable: " + Game.Describe(error));
                 SubscribeBeforeRender();
             }
         }
@@ -129,7 +129,7 @@ namespace ApPatcher.KiboHud
                 catch (Exception error)
                 {
                     slot.Cooldown = RetrySeconds;
-                    HudLog.Write(slot.Mod.Name + ".error", Game.Describe(error));
+                    HudLog.Error(slot.Mod.Name + ".error", Game.Describe(error));
                     Reset(slot.Mod);
                 }
             }
@@ -143,7 +143,7 @@ namespace ApPatcher.KiboHud
             }
             catch (Exception error)
             {
-                HudLog.Write(mod.Name + ".reset", Game.Describe(error));
+                HudLog.Error(mod.Name + ".reset", Game.Describe(error));
             }
         }
     }

@@ -1,5 +1,6 @@
-//! Compiles the Kibo HUD hotfix assembly (`hotfix/*.cs`) with the C# compiler that ships in
-//! Windows, so no managed binary has to be checked in.
+//! Compiles the two embedded HybridCLR assemblies from `hotfix/*.cs`: the `Assembly-CSharp.dll`
+//! loader shim (`CsHotfix.cs`) and the `ApPatcher.KiboHud.dll` runtime it loads. Uses the C#
+//! compiler that ships in Windows, so no managed binary has to be checked in.
 
 use std::env;
 use std::path::{Path, PathBuf};

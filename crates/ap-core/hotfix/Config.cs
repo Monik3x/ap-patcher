@@ -28,6 +28,7 @@ namespace ApPatcher.KiboHud
             path = Path.Combine(path, FileName);
             if (!File.Exists(path))
             {
+                HudLog.Error("config", "missing file " + path);
                 return new HudConfig();
             }
             return Parse(File.ReadAllText(path));

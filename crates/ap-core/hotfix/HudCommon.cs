@@ -13,13 +13,15 @@ namespace ApPatcher.KiboHud
         internal abstract void Reset();
     }
 
-    /// Debug log that only repeats a topic when its message changes.
+    /// Deduplicated log. `Write` is for debugging and off by default; `Error` always logs.
     internal static class HudLog
     {
         internal static bool Enabled;
 
         private static readonly Dictionary<string, string> last = new Dictionary<string, string>();
+        private static readonly Dictionary<string, string> errors = new Dictionary<string, string>();
 
+        /// Repeats a topic only when its message changes.
         internal static void Write(string topic, string message)
         {
             if (!Enabled)
@@ -33,6 +35,18 @@ namespace ApPatcher.KiboHud
             }
             last[topic] = message;
             Debug.Log("[ap-kibo-hud] " + topic + ": " + message);
+        }
+
+        /// Logs each distinct error once per session, even before the configuration is loaded.
+        internal static void Error(string topic, string message)
+        {
+            string line = "[ap-kibo-hud] " + topic + ": " + message;
+            if (errors.ContainsKey(line))
+            {
+                return;
+            }
+            errors[line] = message;
+            Debug.Log(line);
         }
     }
 
@@ -272,6 +286,8 @@ namespace ApPatcher.KiboHud
         internal readonly Component Outline;
         internal Component Icon;
         internal RectTransform IconRect;
+        /// Owner's clock time before which a failed icon is not requested again.
+        internal float IconRetryAt;
         internal Sprite Sprite;
         internal int Frame;
         internal bool Visible = true;
@@ -326,6 +342,18 @@ namespace ApPatcher.KiboHud
         {
             IconRect.sizeDelta = new Vector2(layout.IconSize * iconScale, layout.IconSize * iconScale);
             IconRect.anchoredPosition = new Vector2(layout.IconX * iconScale, 0f);
+        }
+
+        internal void RemoveIcon()
+        {
+            GameObject node = IconRect.gameObject;
+            // Destruction is deferred, so hide the icon first.
+            node.SetActive(false);
+            UnityEngine.Object.Destroy(node);
+            Icon = null;
+            IconRect = null;
+            Sprite = null;
+            iconColored = false;
         }
 
         internal void SetTextColor(Color color)

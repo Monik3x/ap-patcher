@@ -51,6 +51,7 @@ namespace ApPatcher.KiboHud
         private float nativeClock = NativeInterval;
         private float scanClock = ScanInterval;
         private float drawClock;
+        private int lastSceneId;
 
         internal HudRangeMod(int meters)
         {
@@ -80,11 +81,13 @@ namespace ApPatcher.KiboHud
         internal override void Reset()
         {
             targets = new List<Target>();
+            lastSceneId = 0;
             overlay.Destroy();
         }
 
         internal override void Tick(WorldView world, float dt)
         {
+            // The native range is a plain field, so it is kept up to date behind menus too.
             nativeClock += dt;
             if (nativeClock >= NativeInterval)
             {
@@ -97,15 +100,36 @@ namespace ApPatcher.KiboHud
 
             scanClock += dt;
             drawClock += dt;
-            if (drawClock < DrawInterval)
+            bool drawDue = drawClock >= DrawInterval;
+            // While labels may be up, check every frame so they never outlive their page or scene.
+            if (!drawDue && targets.Count == 0)
             {
                 return;
             }
-            drawClock = 0f;
+            if (drawDue)
+            {
+                drawClock = 0f;
+            }
+            WorldState state = world.State;
+            if (state != WorldState.Ready || lastSceneId != world.SceneId)
+            {
+                overlay.Hide();
+                targets = new List<Target>();
+                scanClock = ScanInterval;
+                if (state != WorldState.Ready)
+                {
+                    return;
+                }
+                lastSceneId = world.SceneId;
+            }
+            if (!drawDue)
+            {
+                return;
+            }
             if (scanClock >= ScanInterval)
             {
                 scanClock = 0f;
-                targets = world.Ready ? Scan(world) : new List<Target>();
+                targets = Scan(world);
             }
             Draw(world);
         }
@@ -202,7 +226,7 @@ namespace ApPatcher.KiboHud
 
         private void Draw(WorldView world)
         {
-            if (targets.Count == 0 || !world.Ready || !overlay.BeginDraw())
+            if (targets.Count == 0 || !overlay.BeginDraw())
             {
                 overlay.Hide();
                 return;

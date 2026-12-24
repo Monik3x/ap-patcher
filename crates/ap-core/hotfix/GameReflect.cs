@@ -77,12 +77,18 @@ namespace ApPatcher.KiboHud
         }
     }
 
-    /// One method call site. The overload is resolved from the first call's arguments, searching
-    /// from the most derived type down, and cached per target type.
+    /// One game method by name. Every overload is cached per target type, most derived type first, and
+    /// each call uses the first one that accepts its arguments.
     internal sealed class GameMethod
     {
+        private sealed class Overload
+        {
+            internal MethodInfo Method;
+            internal Type[] Parameters;
+        }
+
         private readonly string name;
-        private readonly Dictionary<Type, MethodInfo> resolved = new Dictionary<Type, MethodInfo>();
+        private readonly Dictionary<Type, List<Overload>> resolved = new Dictionary<Type, List<Overload>>();
 
         internal GameMethod(string name)
         {
@@ -107,61 +113,84 @@ namespace ApPatcher.KiboHud
         /// Call a one-parameter method whose parameter is an enum this assembly cannot name.
         internal void CallEnum(object target, int value)
         {
-            MethodInfo method;
             Type type = target.GetType();
-            if (!resolved.TryGetValue(type, out method))
+            List<Overload> overloads = Overloads(type);
+            for (int i = 0; i < overloads.Count; i++)
             {
-                for (Type t = type; t != null && method == null; t = t.BaseType)
+                Type[] parameters = overloads[i].Parameters;
+                if (parameters.Length == 1 && parameters[0].IsEnum)
                 {
-                    method = t.GetMethod(name, Game.Declared);
+                    overloads[i].Method.Invoke(target, new object[] { Enum.ToObject(parameters[0], value) });
+                    return;
                 }
-                Remember(type, method);
             }
-            Type parameter = method.GetParameters()[0].ParameterType;
-            method.Invoke(target, new object[] { Enum.ToObject(parameter, value) });
+            throw Missing(type);
         }
 
         private MethodInfo Resolve(Type type, object[] args)
         {
-            MethodInfo found;
+            List<Overload> overloads = Overloads(type);
+            for (int i = 0; i < overloads.Count; i++)
+            {
+                if (Accepts(overloads[i].Parameters, args))
+                {
+                    return overloads[i].Method;
+                }
+            }
+            throw Missing(type);
+        }
+
+        private List<Overload> Overloads(Type type)
+        {
+            List<Overload> found;
             if (resolved.TryGetValue(type, out found))
             {
                 return found;
             }
-            for (Type t = type; t != null && found == null; t = t.BaseType)
+            found = new List<Overload>();
+            for (Type t = type; t != null; t = t.BaseType)
             {
                 MethodInfo[] methods = t.GetMethods(Game.Declared);
-                for (int i = 0; i < methods.Length && found == null; i++)
+                for (int i = 0; i < methods.Length; i++)
                 {
-                    if (methods[i].Name == name && Accepts(methods[i], args))
+                    if (methods[i].Name == name && !methods[i].IsGenericMethodDefinition)
                     {
-                        found = methods[i];
+                        Overload overload = new Overload();
+                        overload.Method = methods[i];
+                        overload.Parameters = ParameterTypes(methods[i]);
+                        found.Add(overload);
                     }
                 }
             }
-            Remember(type, found);
+            resolved[type] = found;
             return found;
         }
 
-        private void Remember(Type type, MethodInfo method)
-        {
-            if (method == null)
-            {
-                throw new InvalidOperationException("missing method: " + type.FullName + "." + name);
-            }
-            resolved[type] = method;
-        }
-
-        private static bool Accepts(MethodInfo method, object[] args)
+        private static Type[] ParameterTypes(MethodInfo method)
         {
             ParameterInfo[] parameters = method.GetParameters();
-            if (parameters.Length != args.Length || method.IsGenericMethodDefinition)
+            Type[] result = new Type[parameters.Length];
+            for (int i = 0; i < result.Length; i++)
+            {
+                result[i] = parameters[i].ParameterType;
+            }
+            return result;
+        }
+
+        private Exception Missing(Type type)
+        {
+            return new InvalidOperationException("missing method: " + type.FullName + "." + name);
+        }
+
+        private static bool Accepts(Type[] parameters, object[] args)
+        {
+            if (parameters.Length != args.Length)
             {
                 return false;
             }
             for (int i = 0; i < args.Length; i++)
             {
-                Type expected = parameters[i].ParameterType;
+                Type expected = parameters[i];
                 bool fits = args[i] == null ? !expected.IsValueType : expected.IsInstanceOfType(args[i]);
                 if (!fits)
                 {
@@ -284,6 +313,17 @@ namespace ApPatcher.KiboHud
         {
             IList known = list as IList;
             return known != null ? known[index] : item.Call(list, index);
+        }
+
+        /// Copy of an integer id list, which may be null.
+        internal static int[] Ids(object list)
+        {
+            int[] ids = new int[list == null ? 0 : Count(list)];
+            for (int i = 0; i < ids.Length; i++)
+            {
+                ids[i] = Game.ToInt(At(list, i));
+            }
+            return ids;
         }
 
         /// Null when the key is absent.

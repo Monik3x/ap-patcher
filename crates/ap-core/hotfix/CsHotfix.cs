@@ -25,6 +25,7 @@ public static class CsHotfix
             string dllPath = Path.Combine(dir, "ApPatcher.KiboHud.dll");
             if (!File.Exists(dllPath))
             {
+                Debug.Log("[ap-kibo-hud] loader failed: missing file " + dllPath);
                 return;
             }
             Assembly runtime = null;
@@ -44,15 +45,18 @@ public static class CsHotfix
             Type entry = runtime.GetType("ApPatcher.KiboHud.HudRuntime", false);
             if (entry == null)
             {
+                Debug.Log("[ap-kibo-hud] loader failed: missing type ApPatcher.KiboHud.HudRuntime");
                 return;
             }
             MethodInfo start = entry.GetMethod(
                 "Start",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-            if (start != null)
+            if (start == null)
             {
-                start.Invoke(null, null);
+                Debug.Log("[ap-kibo-hud] loader failed: missing method ApPatcher.KiboHud.HudRuntime.Start");
+                return;
             }
+            start.Invoke(null, null);
         }
         catch (Exception error)
         {
