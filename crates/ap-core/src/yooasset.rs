@@ -1,6 +1,7 @@
 use crate::error::{PatchError, Result};
 use crate::hash::{crc32, file_size_and_crc32, md5_hex};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -629,6 +630,54 @@ pub fn list_temp_part_files(data_dir: &Path, package_name: &str) -> Vec<String> 
     parts
 }
 
+/// Format `path` relative to `root` with forward slashes (unchanged prefix if outside `root`).
+pub(crate) fn rel_posix(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Active package versions, manifest failures, and pending downloads across `KNOWN_YOO_PACKAGES`.
+/// Packages without an entry in a map have nothing to report there.
+#[derive(Debug, Default)]
+pub(crate) struct ObservedPackages {
+    pub packages: BTreeMap<String, String>,
+    pub manifest_errors: BTreeMap<String, Vec<String>>,
+    pub temp_part_files: BTreeMap<String, Vec<String>>,
+}
+
+/// Observe every known package. Discovery failures and corrupt candidates are both recorded in
+/// `manifest_errors`, and such a package never reports an active version: the unreadable file
+/// could be the true current manifest, so an older one must not be promoted.
+pub(crate) fn observe_active_packages(game_root: &Path, data_dir: &Path) -> ObservedPackages {
+    let mut observed = ObservedPackages::default();
+    for &pkg in KNOWN_YOO_PACKAGES {
+        let errors = match discover_package_manifests(data_dir, pkg) {
+            Ok(disc) => {
+                if let (true, Some(active)) = (disc.errors.is_empty(), disc.manifests.first()) {
+                    observed
+                        .packages
+                        .insert(pkg.to_string(), active.manifest.package_version.clone());
+                }
+                disc.errors
+                    .iter()
+                    .map(|e| format!("{}: {}", rel_posix(game_root, &e.bytes_path), e.error))
+                    .collect()
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        if !errors.is_empty() {
+            observed.manifest_errors.insert(pkg.to_string(), errors);
+        }
+        let parts = list_temp_part_files(data_dir, pkg);
+        if !parts.is_empty() {
+            observed.temp_part_files.insert(pkg.to_string(), parts);
+        }
+    }
+    observed
+}
+
 /// Locate the active manifest for `package_name` under `.res/<pkg>/ManifestFiles`, `.res/<pkg>`,
 /// or `StreamingAssets/.res/<pkg>`, verifying its `.hash` MD5 checksum.
 pub fn load_package_manifest(data_dir: &Path, package_name: &str) -> Result<ManifestOnDisk> {
@@ -873,6 +922,7 @@ fn locate_archive_file_impl(
 }
 
 /// Locate a `.r` archive file matching `(expected_size, expected_crc32)` inside a package's `BundleFiles` or `StreamingAssets`.
+#[cfg(test)]
 pub fn locate_archive_file(
     data_dir: &Path,
     package_name: &str,
@@ -1100,5 +1150,58 @@ mod tests {
         assert_eq!(disc.manifests.len(), 1);
         assert_eq!(disc.manifests[0].manifest.package_version, "3330236");
         assert_eq!(disc.errors.len(), 1);
+    }
+
+    /// Denies directory listing to Everyone until dropped, so `is_dir()` succeeds but
+    /// `read_dir()` fails.
+    #[cfg(windows)]
+    struct DenyListing(PathBuf);
+
+    #[cfg(windows)]
+    impl DenyListing {
+        fn icacls(dir: &Path, args: &[&str]) -> bool {
+            std::process::Command::new("icacls")
+                .arg(dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+
+        fn new(dir: &Path) -> Self {
+            let guard = Self(dir.to_path_buf());
+            assert!(Self::icacls(dir, &["/deny", "*S-1-1-0:(RD)"]));
+            guard
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for DenyListing {
+        fn drop(&mut self) {
+            Self::icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_observer_records_unreadable_manifest_dir_as_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("AzurPromiliaJP_Data");
+        let manifest_dir = data_dir.join(".res/default_package/ManifestFiles");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        assert!(observe_active_packages(dir.path(), &data_dir)
+            .manifest_errors
+            .is_empty());
+
+        let _deny = DenyListing::new(&manifest_dir);
+        let discovery_error = discover_package_manifests(&data_dir, "default_package")
+            .unwrap_err()
+            .to_string();
+
+        let observed = observe_active_packages(dir.path(), &data_dir);
+        assert_eq!(
+            observed.manifest_errors,
+            BTreeMap::from([("default_package".to_string(), vec![discovery_error])])
+        );
+        assert!(observed.packages.is_empty());
     }
 }

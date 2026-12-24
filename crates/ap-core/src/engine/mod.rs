@@ -24,7 +24,9 @@ use crate::tx::{
     InstallReceipt, ReceiptBuildIdentity, ReceiptMetadata, StagedFile, TransactionManager,
     RECEIPT_FILENAME, REPAIR_JOURNAL_FILENAME,
 };
-use crate::yooasset::{discover_package_manifests, list_temp_part_files, KNOWN_YOO_PACKAGES};
+use crate::yooasset::{
+    list_temp_part_files, observe_active_packages, ObservedPackages, KNOWN_YOO_PACKAGES,
+};
 use baseline::BundleWorkspace;
 pub use bundles::bundle_targets;
 use bundles::{
@@ -361,30 +363,11 @@ impl PatchEngine {
         let repair_journal_present = self.state_dir.join(REPAIR_JOURNAL_FILENAME).is_file();
         let installed_receipt = tx.load_receipt()?;
 
-        let mut packages = BTreeMap::new();
-        let mut manifest_errors = BTreeMap::new();
-        let mut temp_part_files = BTreeMap::new();
-        for pkg in KNOWN_YOO_PACKAGES {
-            if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
-                if !disc.errors.is_empty() {
-                    // Never promote an older shipped manifest as active when a candidate failed
-                    // verification (the corrupt file could be the true current manifest).
-                    manifest_errors.insert(
-                        (*pkg).to_string(),
-                        disc.errors
-                            .into_iter()
-                            .map(|e| format!("{}: {}", e.bytes_path.display(), e.error))
-                            .collect(),
-                    );
-                } else if let Some(active) = disc.manifests.first() {
-                    packages.insert((*pkg).to_string(), active.manifest.package_version.clone());
-                }
-            }
-            let parts = list_temp_part_files(&data_dir, pkg);
-            if !parts.is_empty() {
-                temp_part_files.insert((*pkg).to_string(), parts);
-            }
-        }
+        let ObservedPackages {
+            packages,
+            manifest_errors,
+            temp_part_files,
+        } = observe_active_packages(&self.game_root, &data_dir);
 
         let build_drift = evaluate_build_drift(
             installed_receipt.as_ref(),
@@ -601,32 +584,15 @@ impl PatchEngine {
         let data_dir = self.data_dir();
 
         // Capture active package versions under the lock and fail fast if the game updated while patched.
-        let mut current_packages = BTreeMap::new();
-        let mut manifest_errors = BTreeMap::new();
-        for pkg in KNOWN_YOO_PACKAGES {
-            if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
-                if !disc.errors.is_empty() {
-                    manifest_errors.insert(
-                        (*pkg).to_string(),
-                        disc.errors
-                            .into_iter()
-                            .map(|e| format!("{}: {}", e.bytes_path.display(), e.error))
-                            .collect(),
-                    );
-                } else if let Some(active) = disc.manifests.first() {
-                    current_packages
-                        .insert((*pkg).to_string(), active.manifest.package_version.clone());
-                }
-            }
-        }
+        let observed = observe_active_packages(&self.game_root, &data_dir);
         if let BuildDrift::GameUpdated {
             assembly_changed,
             changed_packages,
         } = evaluate_build_drift(
             prior_receipt.as_ref(),
             Some(assembly_sha256.as_str()),
-            &current_packages,
-            &manifest_errors,
+            &observed.packages,
+            &observed.manifest_errors,
         ) {
             let mut details = Vec::new();
             if assembly_changed {
@@ -808,7 +774,7 @@ impl PatchEngine {
 
         let build_identity = ReceiptBuildIdentity {
             assembly_sha256: Some(assembly_sha256),
-            package_versions: current_packages,
+            package_versions: observed.packages,
             patched_slices,
         };
 

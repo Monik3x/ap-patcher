@@ -11,10 +11,12 @@ use crate::tx::{
     write_atomic, write_atomic_with_pre_replace_check, FilePatchRecord, InstallReceipt, StateLock,
     TransactionManager, REPAIR_JOURNAL_FILENAME,
 };
-use crate::yooasset::{discover_package_manifests, KNOWN_YOO_PACKAGES, PIPELINE_SCRIPTABLE};
+use crate::yooasset::{
+    observe_active_packages, rel_posix, KNOWN_YOO_PACKAGES, PIPELINE_SCRIPTABLE,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -115,13 +117,6 @@ struct PlannedCacheEdit {
     dirty_bundles_healed: usize,
     expected_size: u64,
     expected_crc32: u32,
-}
-
-fn rel_posix(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 pub fn has_interrupted_cache_repair(state_dir: &Path) -> bool {
@@ -334,30 +329,12 @@ pub(crate) fn repair_cache_with_reviewed_purge<S: PrefsStore>(
     };
 
     let receipt = tx.load_receipt()?;
-    let mut current_packages = BTreeMap::new();
-    let mut manifest_errors = BTreeMap::new();
-    for pkg in KNOWN_YOO_PACKAGES {
-        if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
-            if !disc.errors.is_empty() {
-                manifest_errors.insert(
-                    (*pkg).to_string(),
-                    disc.errors
-                        .iter()
-                        .map(|e| format!("{}: {}", rel_posix(game_root, &e.bytes_path), e.error))
-                        .collect(),
-                );
-            } else if let Some(active) = disc.manifests.first() {
-                current_packages
-                    .insert((*pkg).to_string(), active.manifest.package_version.clone());
-            }
-        }
-    }
-
+    let observed = observe_active_packages(game_root, &data_dir);
     let build_drift = evaluate_build_drift(
         receipt.as_ref(),
         assembly_sha256.as_deref(),
-        &current_packages,
-        &manifest_errors,
+        &observed.packages,
+        &observed.manifest_errors,
     );
     let is_game_updated = matches!(build_drift, BuildDrift::GameUpdated { .. });
 
@@ -1018,6 +995,7 @@ mod tests {
         YooAssetEntry, YooBundleRecord, YooManifest, YooPackFileRecord, PIPELINE_SCRIPTABLE,
         YOOASSET_VERSION,
     };
+    use std::collections::BTreeMap;
 
     fn make_bundle(bytes: &[u8], pack_idx: u32, offset: u32) -> YooBundleRecord {
         YooBundleRecord {

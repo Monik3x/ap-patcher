@@ -6,11 +6,11 @@ use crate::tx::{
     TRANSACTION_FILENAME,
 };
 use crate::yooasset::{
-    discover_package_manifests, list_temp_part_files, ManifestOnDisk, YooManifest,
-    KNOWN_YOO_PACKAGES, PIPELINE_SCRIPTABLE,
+    discover_package_manifests, list_temp_part_files, observe_active_packages, rel_posix,
+    ManifestOnDisk, YooManifest, KNOWN_YOO_PACKAGES, PIPELINE_SCRIPTABLE,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -690,13 +690,6 @@ pub(crate) fn plan_pack_slice_heal(
     }
 }
 
-fn rel_posix(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
 fn verify_receipt_health(
     game_root: &Path,
     state_dir: &Path,
@@ -1373,30 +1366,13 @@ pub fn inspect_install_health(
     };
 
     // First collect observed package versions & manifest errors to establish build drift.
-    let mut current_packages = BTreeMap::new();
-    let mut all_manifest_errors = BTreeMap::new();
-    for pkg in KNOWN_YOO_PACKAGES {
-        if let Ok(disc) = discover_package_manifests(&data_dir, pkg) {
-            if !disc.errors.is_empty() {
-                all_manifest_errors.insert(
-                    (*pkg).to_string(),
-                    disc.errors
-                        .iter()
-                        .map(|e| format!("{}: {}", rel_posix(game_root, &e.bytes_path), e.error))
-                        .collect(),
-                );
-            } else if let Some(active) = disc.manifests.first() {
-                current_packages
-                    .insert((*pkg).to_string(), active.manifest.package_version.clone());
-            }
-        }
-    }
+    let observed = observe_active_packages(game_root, &data_dir);
 
     let build_drift = evaluate_build_drift(
         receipt.as_ref(),
         assembly_sha256.as_deref(),
-        &current_packages,
-        &all_manifest_errors,
+        &observed.packages,
+        &observed.manifest_errors,
     );
     let is_game_updated = matches!(build_drift, BuildDrift::GameUpdated { .. });
 
