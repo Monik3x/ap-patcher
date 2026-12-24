@@ -17,7 +17,9 @@ Keep domain logic separated by responsibility instead of regrowing monolithic fi
 
 - `crates/ap-core/src/serialized/{mod,file,typetree,text,texture}.rs`: `SerializedFile` binary I/O, TypeTree field mapping and edits, text/CSV/StaticText patching, and Texture2D/`.resS` graphics patching.
 - `crates/ap-core/src/engine/{mod,baseline,tables,bundles,repack}.rs`: engine entrypoints, baseline/bundle workspace loading, gameplay/resources table patching, bundle patching stages, and repacking, relocation, and settings staging.
-- `crates/ap-gui/src/{main,state,worker,ui}.rs`: thin `eframe::App` shell, unit-testable `AppState`, background workers, and egui views.
+- `crates/ap-core/src/sources/{mod,pack,parsers,sync}.rs`: translation source re-exports, source descriptors with pinned commits and overlay pack I/O, per-source upstream parsers, and commit resolution and syncing.
+- `crates/ap-gui/src/{main,state,worker,ui,theme,companion}.rs`: thin `eframe::App` shell, unit-testable `AppState`, background workers, egui views, palette and shared widgets, and launcher docking and startup watcher.
+- `crates/ap-gui/src/ui/{companion,diagnostics}.rs`: launcher bar and **Launcher** tab views, and install health and build-drift views.
 - `crates/ap-cli/src/{main,inspect}.rs`: patcher commands and read-only inspection subcommands (`bundle`, `lrgb`, `manifest-diff`, `targets`).
 
 ## Tests and verification
