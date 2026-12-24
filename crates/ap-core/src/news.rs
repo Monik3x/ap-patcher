@@ -489,37 +489,39 @@ pub fn http_cache_entry_filename(mapped_name: u64) -> String {
     format!("{mapped_name:X}")
 }
 
-/// Write translated news articles atomically as full `HTTP/1.1 200 OK` cached responses into a
-/// Unity BestHTTP game cache root:
-/// - index file at `<user_cache_root>/Library`
-/// - cached response files at `<user_cache_root>/HTTPCache/<MAPPED_NAME_UPPER_HEX>`
-///
-/// Validates the entire batch (including duplicate URL checks) in memory first, rejects ambiguous
-/// existing `Library` records, reserves fresh response slots with `create_new(true)` (skipping
-/// any already-occupied filenames without overwriting or deleting pre-existing files), publishes
-/// `Library` atomically, verifies full readback, and retires superseded response files only when
-/// no entry in the published index references them.
-/// Verify that every entry in `idx` references an existing `<root>/HTTPCache/<HEX>` file whose
-/// serialized HTTP/1.1 response headers and body length match the index record.
+/// Check that every entry in `idx` has an `HTTPCache` response file consistent with its record.
+/// The index mixes our entries with ones the game cached, so this checks structure only.
 fn index_entries_match_disk(user_cache_root: &Path, idx: &HttpCacheIndex) -> bool {
     let cache_dir = user_cache_root.join("HTTPCache");
-    for entry in &idx.entries {
-        let p = cache_dir.join(http_cache_entry_filename(entry.mapped_name));
-        let Ok(raw) = fs::read(&p) else {
-            return false;
-        };
-        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        let body = &raw[split + 4..];
-        if body.len() != entry.body_length as usize {
-            return false;
-        }
-        if verify_cached_http_response(&raw, body, &entry.etag, &entry.last_modified).is_err() {
-            return false;
-        }
+    idx.entries.iter().all(|entry| {
+        fs::read(cache_dir.join(http_cache_entry_filename(entry.mapped_name)))
+            .is_ok_and(|raw| cached_response_matches_entry(&raw, entry))
+    })
+}
+
+/// Structural consistency of any BestHTTP cached response with its index record: an HTTP header
+/// block, the recorded body length, and each validator the index records. Unlike
+/// `verify_cached_http_response`, it accepts any status, `cache-control`, or `content-length`,
+/// since those are the origin server's choice for responses the game cached itself.
+fn cached_response_matches_entry(raw: &[u8], entry: &HttpCacheEntry) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    if !raw.starts_with(b"HTTP/") || raw.len() - (split + 4) != entry.body_length as usize {
+        return false;
     }
-    true
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let validator_matches = |name: &str, expected: &str| {
+        let expected = expected.trim();
+        expected.is_empty()
+            || head
+                .split("\r\n")
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .any(|(k, v)| k.trim().eq_ignore_ascii_case(name) && v.trim() == expected)
+    };
+    validator_matches("etag", &entry.etag)
+        && validator_matches("last-modified", &entry.last_modified)
 }
 
 /// OS-owned exclusive lock on `<user_cache_root>/Library.ap_lock`, held by both publication and
@@ -596,6 +598,16 @@ fn recover_http_cache_library_locked(
     Ok(true)
 }
 
+/// Write translated news articles atomically as full `HTTP/1.1 200 OK` cached responses into a
+/// Unity BestHTTP game cache root:
+/// - index file at `<user_cache_root>/Library`
+/// - cached response files at `<user_cache_root>/HTTPCache/<MAPPED_NAME_UPPER_HEX>`
+///
+/// Validates the entire batch (including duplicate URL checks) in memory first, rejects ambiguous
+/// existing `Library` records, reserves fresh response slots with `create_new(true)` (skipping
+/// any already-occupied filenames without overwriting or deleting pre-existing files), publishes
+/// `Library` atomically, verifies full readback, and retires superseded response files only when
+/// no entry in the published index references them.
 pub fn write_news_to_http_cache(
     user_cache_root: &Path,
     articles: &[PreparedNewsArticle],
@@ -1447,5 +1459,127 @@ mod tests {
         fs::write(&backup, &original_lib).unwrap();
         assert!(!recover_http_cache_library(root).unwrap());
         assert!(!backup.exists());
+    }
+
+    fn game_entry(url: &str, mapped_name: u64, body: &str, etag: &str) -> HttpCacheEntry {
+        HttpCacheEntry {
+            url: url.into(),
+            field_u64_a: 0,
+            body_length: body.len() as i32,
+            flag0: 0,
+            timestamps_16: [0; 16],
+            mapped_name,
+            etag: etag.into(),
+            last_modified: String::new(),
+            meta_32: [0; 32],
+            flag1: 0,
+            trailing_8: [0; 8],
+        }
+    }
+
+    /// Responses the game cached itself carry the origin server's headers, not ours. They must not
+    /// block recovery after a publisher dies while holding `Library.ap_backup`.
+    #[test]
+    fn game_cached_entries_survive_interrupted_publish_and_recovery() {
+        let ours = PreparedNewsArticle {
+            url: "https://example.test/news/ours".into(),
+            body: b"ORIGINAL".to_vec(),
+            etag: "\"a-long-original-etag-0123456789\"".into(),
+            last_modified: String::new(),
+        };
+        // A shorter index is left torn and restored from backup; a longer one is already complete.
+        let shorter = PreparedNewsArticle {
+            body: b"NEW".to_vec(),
+            etag: "\"n\"".into(),
+            ..ours.clone()
+        };
+        let longer = PreparedNewsArticle {
+            url: "https://example.test/news/added".into(),
+            ..shorter.clone()
+        };
+        let game_responses = [
+            (
+                0x10,
+                "public",
+                "\"g1\"",
+                "HTTP/1.1 200 OK\r\nETag: \"g1\"\r\nContent-Length: 6\r\nCache-Control: public, max-age=3600\r\n\r\npublic",
+            ),
+            (
+                0x11,
+                "bare",
+                "",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nbare",
+            ),
+        ];
+
+        for (update, expect_restored) in [(&shorter, true), (&longer, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let library = root.join(HTTPCACHE_LIBRARY_FILENAME);
+            let backup = root.join(HTTPCACHE_LIBRARY_BACKUP_FILENAME);
+            write_news_to_http_cache(root, std::slice::from_ref(&ours)).unwrap();
+            let mut idx = HttpCacheIndex::parse(&fs::read(&library).unwrap()).unwrap();
+            for (id, body, etag, raw) in game_responses {
+                let url = format!("https://example.test/game/{id}");
+                idx.entries.push(game_entry(&url, id, body, etag));
+                let path = root.join("HTTPCache").join(http_cache_entry_filename(id));
+                fs::write(path, raw).unwrap();
+            }
+            let original_lib = idx.serialize();
+            fs::write(&library, &original_lib).unwrap();
+
+            // Unwinding out of the publish skips its rollback, as a killed process would.
+            let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_news_to_http_cache_inner(
+                    root,
+                    std::slice::from_ref(update),
+                    || {},
+                    || std::panic::resume_unwind(Box::new("killed")),
+                )
+            }));
+            assert!(killed.is_err());
+            assert_eq!(fs::read(&backup).unwrap(), original_lib);
+
+            assert_eq!(recover_http_cache_library(root).unwrap(), expect_restored);
+            assert!(!backup.exists());
+            if expect_restored {
+                assert_eq!(fs::read(&library).unwrap(), original_lib);
+            }
+
+            assert_eq!(
+                write_news_to_http_cache(root, std::slice::from_ref(update)).unwrap(),
+                1
+            );
+            let published = HttpCacheIndex::parse(&fs::read(&library).unwrap()).unwrap();
+            for (i, (id, _, _, raw)) in game_responses.into_iter().enumerate() {
+                assert!(published.entries.contains(&idx.entries[i + 1]));
+                let path = root.join("HTTPCache").join(http_cache_entry_filename(id));
+                assert_eq!(fs::read(path).unwrap(), raw.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn cached_response_check_rejects_responses_that_disagree_with_the_index() {
+        let mut entry = game_entry("https://example.test/game", 1, "body", "\"e\"");
+        entry.last_modified = "Mon, 01 Dec 2026 00:00:00 GMT".into();
+        let good =
+            "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nLast-Modified: Mon, 01 Dec 2026 00:00:00 GMT\r\n\r\nbody";
+        assert!(cached_response_matches_entry(good.as_bytes(), &entry));
+        for (from, to) in [
+            ("HTTP/", "JUNK/"),
+            ("\r\n\r\n", "\r\n"),
+            ("body", "bod"),
+            ("\"e\"", "\"other\""),
+            ("ETag", "X-ETag"),
+            ("01 Dec", "02 Dec"),
+        ] {
+            let bad = good.replace(from, to);
+            assert_ne!(bad, good);
+            assert!(
+                !cached_response_matches_entry(bad.as_bytes(), &entry),
+                "accepted after replacing {from:?} with {to:?}"
+            );
+        }
     }
 }
