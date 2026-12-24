@@ -1,4 +1,4 @@
-use ap_core::catalog::{default_state_dir, CatalogIndex};
+use ap_core::catalog::{default_state_dir, CatalogIndex, PatchMapping};
 use ap_core::channel::load_data_pack_file;
 use ap_core::codec::{mmap_decrypt, GameKeys};
 use ap_core::engine::{bundle_targets, BuildDrift, PatchEngine, PatchOptions};
@@ -10,8 +10,8 @@ use ap_core::serialized::{map_typetree_fields, FieldLookup, SerializedFile};
 use ap_core::unityfs::UnityFsBundle;
 use ap_core::vstring::VStringPool;
 use ap_core::yooasset::{
-    list_package_manifests, load_package_manifest, locate_archive_file_named, ManifestOnDisk,
-    PIPELINE_SCRIPTABLE,
+    discover_package_manifests, load_package_manifest, locate_archive_file_named, ManifestOnDisk,
+    YooManifest, PIPELINE_SCRIPTABLE,
 };
 use clap::Subcommand;
 use std::collections::{BTreeSet, HashMap};
@@ -172,39 +172,129 @@ pub fn run_inspect(cmd: InspectCommand, json: bool) -> Result<()> {
     }
 }
 
-fn load_keys_and_vpool(
-    game_dir: &Path,
-    zip_path: &Path,
-) -> Result<(GameKeys, VStringPool, ap_core::catalog::PatchMapping)> {
+/// Load every manifest of `package`, newest first, failing on any corrupt one instead of
+/// falling back to an older manifest (same policy as the patch engine). Empty when the package
+/// has no manifests.
+fn load_verified_manifests(data_dir: &Path, package: &str) -> Result<Vec<ManifestOnDisk>> {
+    let discovery = discover_package_manifests(data_dir, package)?;
+    if let Some(err) = discovery.errors.first() {
+        return Err(PatchError::Format(format!(
+            "package '{package}' has corrupt/unreadable manifest '{}': {}",
+            err.bytes_path.display(),
+            err.error
+        )));
+    }
+    Ok(discovery.manifests)
+}
+
+/// Whether bundles are slices of a shared pack archive rather than standalone archives.
+fn has_packed_bundles(manifest: &YooManifest) -> bool {
+    manifest.pipeline == PIPELINE_SCRIPTABLE && !manifest.pack_files.is_empty()
+}
+
+/// Locate the archive on disk that contains `bundle_id`.
+fn locate_manifest_bundle_archive(
+    data_dir: &Path,
+    package: &ManifestOnDisk,
+    bundle_id: u32,
+) -> Result<PathBuf> {
+    let manifest = &package.manifest;
+    let bundle = &manifest.bundles[bundle_id as usize];
+    let (size, crc32) = if has_packed_bundles(manifest) {
+        let pack_file = &manifest.pack_files[bundle.pack_file_index as usize];
+        (pack_file.size, pack_file.crc32)
+    } else {
+        (bundle.file_size, bundle.crc32)
+    };
+    locate_archive_file_named(
+        data_dir,
+        &package.package_name,
+        manifest
+            .expected_archive_filename_for_bundle(bundle_id as usize)
+            .as_deref(),
+        size,
+        crc32,
+    )
+}
+
+/// Locate, decrypt, and parse the VString pool, returning its archive path alongside it.
+fn load_vstring_pool(
+    data_dir: &Path,
+    raw_base: &ManifestOnDisk,
+    pool_self_id: u32,
+    keys: &GameKeys,
+) -> Result<(PathBuf, VStringPool)> {
+    let entry = raw_base
+        .manifest
+        .find_asset_by_vstring_id(pool_self_id)
+        .ok_or_else(|| {
+            PatchError::MissingContent(format!(
+                "pool_self_id={pool_self_id} not found in raw_base_package"
+            ))
+        })?;
+    let path = locate_manifest_bundle_archive(data_dir, raw_base, entry.bundle_id)?;
+    let (plain, _) = mmap_decrypt(&fs::read(&path)?, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
+    Ok((path, VStringPool::parse(&plain)?))
+}
+
+/// Locate the `table_data.bytes` archive, preferring `raw_streaming_package` when it lists it.
+fn resolve_table_data_archive(
+    data_dir: &Path,
+    raw_streaming: Option<&ManifestOnDisk>,
+    raw_base: &ManifestOnDisk,
+    vpool: &VStringPool,
+    table_asset: &str,
+) -> Result<PathBuf> {
+    let table_vid = vpool.find_id(table_asset).ok_or_else(|| {
+        PatchError::MissingContent(format!(
+            "table_asset '{table_asset}' not found in VString pool"
+        ))
+    })?;
+    let (package, entry) = raw_streaming
+        .into_iter()
+        .chain([raw_base])
+        .find_map(|m| Some((m, m.manifest.find_asset_by_vstring_id(table_vid)?)))
+        .ok_or_else(|| {
+            PatchError::MissingContent("table_data.bytes not found in raw manifests".into())
+        })?;
+    locate_manifest_bundle_archive(data_dir, package, entry.bundle_id)
+}
+
+/// Locate and decrypt `table_data.bytes` from an install.
+fn load_table_data(
+    data_dir: &Path,
+    raw_base: &ManifestOnDisk,
+    vpool: &VStringPool,
+    table_asset: &str,
+    keys: &GameKeys,
+) -> Result<Vec<u8>> {
+    let streaming = load_verified_manifests(data_dir, "raw_streaming_package")?;
+    let path =
+        resolve_table_data_archive(data_dir, streaming.first(), raw_base, vpool, table_asset)?;
+    let (plain, _) = mmap_decrypt(&fs::read(&path)?, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
+    Ok(plain)
+}
+
+struct InstallContext {
+    keys: GameKeys,
+    vpool: VStringPool,
+    mapping: PatchMapping,
+    raw_base: ManifestOnDisk,
+}
+
+fn load_keys_and_vpool(game_dir: &Path, zip_path: &Path) -> Result<InstallContext> {
     let pack = load_data_pack_file(zip_path, None)?;
-    let engine = PatchEngine::new(game_dir, game_dir.join(".ap-patcher-state"));
+    let engine = PatchEngine::new(game_dir, default_state_dir(game_dir));
     let keys = engine.extract_keys(&pack.mapping)?;
     let data_dir = engine.data_dir();
     let raw_base = load_package_manifest(&data_dir, "raw_base_package")?;
-    let pool_entry = raw_base
-        .manifest
-        .find_asset_by_vstring_id(pack.mapping.pool_self_id)
-        .ok_or_else(|| {
-            PatchError::MissingContent(format!(
-                "pool_self_id={} not found in raw_base_package",
-                pack.mapping.pool_self_id
-            ))
-        })?;
-    let pool_bundle = &raw_base.manifest.bundles[pool_entry.bundle_id as usize];
-    let pool_fname = raw_base
-        .manifest
-        .expected_archive_filename_for_bundle(pool_entry.bundle_id as usize);
-    let pool_path = locate_archive_file_named(
-        &data_dir,
-        "raw_base_package",
-        pool_fname.as_deref(),
-        pool_bundle.file_size,
-        pool_bundle.crc32,
-    )?;
-    let pool_enc = fs::read(&pool_path)?;
-    let (pool_plain, _) = mmap_decrypt(&pool_enc, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
-    let vpool = VStringPool::parse(&pool_plain)?;
-    Ok((keys, vpool, pack.mapping))
+    let (_, vpool) = load_vstring_pool(&data_dir, &raw_base, pack.mapping.pool_self_id, &keys)?;
+    Ok(InstallContext {
+        keys,
+        vpool,
+        mapping: pack.mapping,
+        raw_base,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,7 +313,7 @@ fn run_inspect_bundle(
         let key = match (game_dir, zip_path) {
             (Some(g), Some(z)) => {
                 let pack = load_data_pack_file(z, None)?;
-                let engine = PatchEngine::new(g, g.join(".ap-patcher-state"));
+                let engine = PatchEngine::new(g, default_state_dir(g));
                 Some(engine.extract_keys(&pack.mapping)?.bundle_aes128_key)
             }
             _ => None,
@@ -242,7 +332,7 @@ fn run_inspect_bundle(
         let asset_path = asset.ok_or_else(|| {
             PatchError::Settings("provide --asset <Assets/...> or --bundle-file <path>".into())
         })?;
-        let (keys, vpool, _) = load_keys_and_vpool(g, z)?;
+        let InstallContext { keys, vpool, .. } = load_keys_and_vpool(g, z)?;
         let data_dir = g.join("AzurPromiliaJP_Data");
         let manifest = load_package_manifest(&data_dir, package)?;
         let vid = vpool.find_id(asset_path).ok_or_else(|| {
@@ -257,38 +347,19 @@ fn run_inspect_bundle(
                 ))
             })?;
         let brec = &manifest.manifest.bundles[entry.bundle_id as usize];
-        let slice = if manifest.manifest.pipeline == PIPELINE_SCRIPTABLE
-            && !manifest.manifest.pack_files.is_empty()
-        {
-            let pf = &manifest.manifest.pack_files[brec.pack_file_index as usize];
-            let pack_path = locate_archive_file_named(
-                &data_dir,
-                package,
-                pf.filename().as_deref(),
-                pf.size,
-                pf.crc32,
-            )?;
-            let full = fs::read(&pack_path)?;
+        let path = locate_manifest_bundle_archive(&data_dir, &manifest, entry.bundle_id)?;
+        let archive = fs::read(&path)?;
+        let slice = if has_packed_bundles(&manifest.manifest) {
             let off = brec.pack_offset as usize;
             let sz = brec.file_size as usize;
-            if off + sz > full.len() {
+            if off + sz > archive.len() {
                 return Err(PatchError::Format(
                     "packed bundle slice out of bounds".into(),
                 ));
             }
-            full[off..off + sz].to_vec()
+            archive[off..off + sz].to_vec()
         } else {
-            let fname = manifest
-                .manifest
-                .expected_archive_filename_for_bundle(entry.bundle_id as usize);
-            let path = locate_archive_file_named(
-                &data_dir,
-                package,
-                fname.as_deref(),
-                brec.file_size,
-                brec.crc32,
-            )?;
-            fs::read(&path)?
+            archive
         };
         let bundle = UnityFsBundle::parse(&slice, Some(&keys.bundle_aes128_key))?;
         (
@@ -457,43 +528,14 @@ fn run_inspect_lrgb(
                 "--zip is required when decrypting table_data.bytes from --game-dir".into(),
             )
         })?;
-        let (keys, vpool, mapping) = load_keys_and_vpool(g, z)?;
-        let data_dir = g.join("AzurPromiliaJP_Data");
-        let table_vid = vpool.find_id(&mapping.table_asset).ok_or_else(|| {
-            PatchError::MissingContent(format!(
-                "table_asset '{}' not found in VString pool",
-                mapping.table_asset
-            ))
-        })?;
-        let (pkg_name, manifest) = match load_package_manifest(&data_dir, "raw_streaming_package") {
-            Ok(m) if m.manifest.find_asset_by_vstring_id(table_vid).is_some() => {
-                ("raw_streaming_package", m)
-            }
-            _ => (
-                "raw_base_package",
-                load_package_manifest(&data_dir, "raw_base_package")?,
-            ),
-        };
-        let entry = manifest
-            .manifest
-            .find_asset_by_vstring_id(table_vid)
-            .ok_or_else(|| {
-                PatchError::MissingContent("table_data.bytes not found in manifest".into())
-            })?;
-        let brec = &manifest.manifest.bundles[entry.bundle_id as usize];
-        let fname = manifest
-            .manifest
-            .expected_archive_filename_for_bundle(entry.bundle_id as usize);
-        let path = locate_archive_file_named(
-            &data_dir,
-            pkg_name,
-            fname.as_deref(),
-            brec.file_size,
-            brec.crc32,
-        )?;
-        let enc = fs::read(&path)?;
-        let (plain, _) = mmap_decrypt(&enc, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
-        plain
+        let ctx = load_keys_and_vpool(g, z)?;
+        load_table_data(
+            &g.join("AzurPromiliaJP_Data"),
+            &ctx.raw_base,
+            &ctx.vpool,
+            &ctx.mapping.table_asset,
+            &ctx.keys,
+        )?
     };
 
     let dir = parse_table_directory(&table_plain)?;
@@ -811,6 +853,32 @@ fn rel_posix(root: &Path, full: &Path) -> Result<String> {
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// Load the active manifest of each package used by a fixture, adding every manifest file on
+/// disk to `files`. Packages without manifests are skipped; corrupt manifests are errors.
+fn collect_package_manifests(
+    game_dir: &Path,
+    data_dir: &Path,
+    files: &mut BTreeSet<String>,
+) -> Result<HashMap<String, ManifestOnDisk>> {
+    let mut manifests = HashMap::new();
+    for pkg in [
+        "raw_base_package",
+        "raw_streaming_package",
+        "default_package",
+        "static_package",
+    ] {
+        let found = load_verified_manifests(data_dir, pkg)?;
+        for m in &found {
+            files.insert(rel_posix(game_dir, &m.bytes_path)?);
+            files.insert(rel_posix(game_dir, &m.hash_path)?);
+        }
+        if let Some(active) = found.into_iter().next() {
+            manifests.insert(pkg.to_string(), active);
+        }
+    }
+    Ok(manifests)
+}
+
 fn run_inspect_targets(
     game_dir: &Path,
     zip_path: &Path,
@@ -821,7 +889,7 @@ fn run_inspect_targets(
 ) -> Result<()> {
     let pack = load_data_pack_file(zip_path, None)?;
     let catalog_idx = CatalogIndex::build(&pack.catalog, None)?;
-    let engine = PatchEngine::new(game_dir, game_dir.join(".ap-patcher-state"));
+    let engine = PatchEngine::new(game_dir, default_state_dir(game_dir));
     let keys = engine.extract_keys(&pack.mapping)?;
     let data_dir = engine.data_dir();
 
@@ -839,97 +907,20 @@ fn run_inspect_targets(
         }
     }
 
-    let mut manifests: HashMap<String, ManifestOnDisk> = HashMap::new();
-    for pkg in [
-        "raw_base_package",
-        "raw_streaming_package",
-        "default_package",
-        "static_package",
-    ] {
-        if let Ok(cands) = list_package_manifests(&data_dir, pkg) {
-            for c in &cands {
-                if c.bytes_path.is_file() {
-                    files.insert(rel_posix(game_dir, &c.bytes_path)?);
-                }
-                if c.hash_path.is_file() {
-                    files.insert(rel_posix(game_dir, &c.hash_path)?);
-                }
-            }
-            if let Some(first) = cands.into_iter().next() {
-                manifests.insert(pkg.to_string(), first);
-            }
-        }
-    }
-
+    let manifests = collect_package_manifests(game_dir, &data_dir, &mut files)?;
     let raw_base = manifests
         .get("raw_base_package")
         .ok_or_else(|| PatchError::MissingContent("missing raw_base_package manifest".into()))?;
-    let pool_entry = raw_base
-        .manifest
-        .find_asset_by_vstring_id(pack.mapping.pool_self_id)
-        .ok_or_else(|| {
-            PatchError::MissingContent(format!(
-                "pool_self_id={} not found in raw_base_package",
-                pack.mapping.pool_self_id
-            ))
-        })?;
-    let pool_bundle = &raw_base.manifest.bundles[pool_entry.bundle_id as usize];
-    let pool_fname = raw_base
-        .manifest
-        .expected_archive_filename_for_bundle(pool_entry.bundle_id as usize);
-    let pool_path = locate_archive_file_named(
-        &data_dir,
-        "raw_base_package",
-        pool_fname.as_deref(),
-        pool_bundle.file_size,
-        pool_bundle.crc32,
-    )?;
+    let (pool_path, vpool) =
+        load_vstring_pool(&data_dir, raw_base, pack.mapping.pool_self_id, &keys)?;
     files.insert(rel_posix(game_dir, &pool_path)?);
-    let pool_enc = fs::read(&pool_path)?;
-    let (pool_plain, _) = mmap_decrypt(&pool_enc, &keys.mmap_aes_key, &keys.mmap_aes_iv)?;
-    let vpool = VStringPool::parse(&pool_plain)?;
 
-    let table_vid = vpool.find_id(&pack.mapping.table_asset).ok_or_else(|| {
-        PatchError::MissingContent(format!(
-            "table_asset '{}' not found in VString pool",
-            pack.mapping.table_asset
-        ))
-    })?;
-    let (table_pkg, table_bundle, table_fname) = match manifests
-        .get("raw_streaming_package")
-        .and_then(|m| {
-            m.manifest
-                .find_asset_by_vstring_id(table_vid)
-                .map(|e| (m, e))
-        }) {
-        Some((m, e)) => (
-            "raw_streaming_package",
-            &m.manifest.bundles[e.bundle_id as usize],
-            m.manifest
-                .expected_archive_filename_for_bundle(e.bundle_id as usize),
-        ),
-        None => {
-            let e = raw_base
-                .manifest
-                .find_asset_by_vstring_id(table_vid)
-                .ok_or_else(|| {
-                    PatchError::MissingContent("table_data.bytes not found in raw manifests".into())
-                })?;
-            (
-                "raw_base_package",
-                &raw_base.manifest.bundles[e.bundle_id as usize],
-                raw_base
-                    .manifest
-                    .expected_archive_filename_for_bundle(e.bundle_id as usize),
-            )
-        }
-    };
-    let table_path = locate_archive_file_named(
+    let table_path = resolve_table_data_archive(
         &data_dir,
-        table_pkg,
-        table_fname.as_deref(),
-        table_bundle.file_size,
-        table_bundle.crc32,
+        manifests.get("raw_streaming_package"),
+        raw_base,
+        &vpool,
+        &pack.mapping.table_asset,
     )?;
     files.insert(rel_posix(game_dir, &table_path)?);
 
@@ -943,18 +934,7 @@ fn run_inspect_targets(
         let Some(entry) = m.manifest.find_asset_by_vstring_id(vid) else {
             return Ok(());
         };
-        let brec = &m.manifest.bundles[entry.bundle_id as usize];
-        let path = if m.manifest.pipeline == PIPELINE_SCRIPTABLE
-            && !m.manifest.pack_files.is_empty()
-        {
-            let pf = &m.manifest.pack_files[brec.pack_file_index as usize];
-            locate_archive_file_named(&data_dir, pkg, pf.filename().as_deref(), pf.size, pf.crc32)?
-        } else {
-            let fname = m
-                .manifest
-                .expected_archive_filename_for_bundle(entry.bundle_id as usize);
-            locate_archive_file_named(&data_dir, pkg, fname.as_deref(), brec.file_size, brec.crc32)?
-        };
+        let path = locate_manifest_bundle_archive(&data_dir, m, entry.bundle_id)?;
         files.insert(rel_posix(game_dir, &path)?);
         Ok(())
     };
@@ -997,6 +977,127 @@ fn run_inspect_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ap_core::codec::mmap_encrypt_with_key_table;
+    use ap_core::hash::{crc32, md5_hex};
+    use ap_core::yooasset::{YooAssetEntry, YooBundleRecord, PIPELINE_RAW, YOOASSET_VERSION};
+
+    const TABLE_ASSET: &str = "Assets/table_data.bytes";
+    const KEYS: GameKeys = GameKeys {
+        mmap_aes_key: [1; 32],
+        mmap_aes_iv: [2; 16],
+        bundle_aes128_key: [3; 16],
+        prefs_xor_key: [4; 16],
+    };
+
+    /// Ship a raw package whose only bundle is `body`, listed as asset id 0 (`TABLE_ASSET`).
+    /// Returns the decrypted archive contents.
+    fn write_raw_package(data_dir: &Path, package: &str, version: &str, body: &[u8]) -> Vec<u8> {
+        let mut plain = vec![0u8; 0x1018];
+        plain[..4].copy_from_slice(&1u32.to_le_bytes());
+        plain[4..8].copy_from_slice(&0x1010u32.to_le_bytes());
+        plain.extend_from_slice(body);
+        let archive =
+            mmap_encrypt_with_key_table(&plain, &[7; 4096], &KEYS.mmap_aes_key, &KEYS.mmap_aes_iv)
+                .unwrap();
+        let (plain, _) = mmap_decrypt(&archive, &KEYS.mmap_aes_key, &KEYS.mmap_aes_iv).unwrap();
+
+        let dir = data_dir.join("StreamingAssets/.res").join(package);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{version}.r")), &archive).unwrap();
+        let manifest = YooManifest {
+            version: YOOASSET_VERSION.into(),
+            header_flags: [0; 11],
+            pipeline: PIPELINE_RAW.into(),
+            package_name: package.into(),
+            package_version: version.into(),
+            package_note: String::new(),
+            assets: vec![YooAssetEntry {
+                bundle_id: 0,
+                path_vstring_id: 0,
+                extra: [0; 4],
+            }],
+            asset_deps: vec![],
+            bundles: vec![YooBundleRecord {
+                file_size: archive.len() as u64,
+                crc32: crc32(&archive),
+                raw_fields: [0; 56],
+                pack_file_index: 0,
+                pack_offset: 0,
+            }],
+            bundle_deps: vec![],
+            extra_records: vec![],
+            pack_files: vec![],
+            trailing_bytes: vec![],
+        };
+        let bytes = manifest.serialize().unwrap();
+        fs::write(dir.join(format!("{version}.bytes")), &bytes).unwrap();
+        fs::write(dir.join(format!("{version}.hash")), md5_hex(&bytes)).unwrap();
+        plain
+    }
+
+    fn corrupt_manifest(data_dir: &Path, package: &str, version: &str) {
+        let path = data_dir
+            .join("StreamingAssets/.res")
+            .join(package)
+            .join(format!("{version}.bytes"));
+        fs::write(path, b"corrupt").unwrap();
+    }
+
+    fn assert_corrupt_streaming_error(err: PatchError) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("raw_streaming_package") && msg.contains("AP-CHECKSUM"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_table_data_falls_back_to_raw_base_only_without_streaming_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let base_plain = write_raw_package(data_dir, "raw_base_package", "1", b"base");
+        let raw_base = load_package_manifest(data_dir, "raw_base_package").unwrap();
+        let vpool = VStringPool::from_strings(vec![Some(TABLE_ASSET.into())], 1);
+        let load = || load_table_data(data_dir, &raw_base, &vpool, TABLE_ASSET, &KEYS);
+
+        assert_eq!(load().unwrap(), base_plain);
+
+        let streaming_plain = write_raw_package(data_dir, "raw_streaming_package", "1", b"stream");
+        assert_eq!(load().unwrap(), streaming_plain);
+
+        // A corrupt manifest must surface even when an older valid one is available.
+        write_raw_package(data_dir, "raw_streaming_package", "2", b"stream v2");
+        corrupt_manifest(data_dir, "raw_streaming_package", "2");
+        assert_corrupt_streaming_error(load().unwrap_err());
+
+        corrupt_manifest(data_dir, "raw_streaming_package", "1");
+        assert_corrupt_streaming_error(load().unwrap_err());
+    }
+
+    #[test]
+    fn test_collect_package_manifests_skips_absent_and_rejects_corrupt_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("AzurPromiliaJP_Data");
+        write_raw_package(&data_dir, "raw_base_package", "1", b"base");
+
+        let mut files = BTreeSet::new();
+        let manifests = collect_package_manifests(tmp.path(), &data_dir, &mut files).unwrap();
+        assert_eq!(
+            manifests.keys().collect::<Vec<_>>(),
+            vec!["raw_base_package"]
+        );
+        let dir = "AzurPromiliaJP_Data/StreamingAssets/.res/raw_base_package";
+        assert_eq!(
+            files.into_iter().collect::<Vec<_>>(),
+            vec![format!("{dir}/1.bytes"), format!("{dir}/1.hash")]
+        );
+
+        write_raw_package(&data_dir, "raw_streaming_package", "1", b"stream");
+        corrupt_manifest(&data_dir, "raw_streaming_package", "1");
+        assert_corrupt_streaming_error(
+            collect_package_manifests(tmp.path(), &data_dir, &mut BTreeSet::new()).unwrap_err(),
+        );
+    }
 
     #[test]
     fn test_diff_manifest_sizes_handles_string_and_int_sizes_and_only_present() {
