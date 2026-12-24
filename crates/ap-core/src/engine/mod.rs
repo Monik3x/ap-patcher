@@ -3,9 +3,7 @@ mod bundles;
 mod repack;
 mod tables;
 
-use crate::catalog::{
-    default_user_game_cache_dir, CatalogIndex, CommunityLanguagePack, PatchMapping,
-};
+use crate::catalog::{default_user_game_cache_dir, CatalogIndex, PatchMapping};
 use crate::channel::LoadedDataPack;
 use crate::codec::{decode_protected_metadata, extract_game_keys, GameKeys};
 use crate::error::{PatchError, Result};
@@ -93,6 +91,31 @@ pub enum BuildDrift {
     },
     /// Receipt build identity or current manifests are incomplete/unreadable; cannot prove alignment or drift.
     Unknown { reason: String },
+}
+
+impl BuildDrift {
+    /// One-line description of a confirmed game update, e.g.
+    /// `GameAssembly.dll changed, default_package: 1 -> 2`; `None` for every other state.
+    pub fn change_summary(&self) -> Option<String> {
+        let BuildDrift::GameUpdated {
+            assembly_changed,
+            changed_packages,
+        } = self
+        else {
+            return None;
+        };
+        let mut details = Vec::new();
+        if *assembly_changed {
+            details.push("GameAssembly.dll changed".to_string());
+        }
+        details.extend(changed_packages.iter().map(|d| {
+            format!(
+                "{}: {} -> {}",
+                d.package, d.receipt_version, d.current_version
+            )
+        }));
+        Some(details.join(", "))
+    }
 }
 
 /// Infer legacy receipt package versions from recorded `manifest_<pkg>` filenames when a receipt
@@ -428,19 +451,9 @@ impl PatchEngine {
         self.extract_keys_with_assembly_sha(mapping).map(|(k, _)| k)
     }
 
-    /// Execute a full transactional patch pass using the platform default PlayerPrefs store
-    /// (Windows Registry HKCU on Windows when `disable_taa` is requested or being undone).
-    pub fn apply(
-        &self,
-        pack: &LoadedDataPack,
-        overlay: Option<&CommunityLanguagePack>,
-        opts: &PatchOptions,
-    ) -> Result<ApplyReport> {
-        self.apply_with_progress(pack, overlay, opts, |_| {})
-    }
-
-    /// Execute a full transactional patch pass accepting either a Lani27 `CommunityLanguagePack`
-    /// or a synced `ExternalSourcePack` overlay.
+    /// Execute a full transactional patch pass with an optional community or external overlay,
+    /// using the platform default PlayerPrefs store (Windows Registry HKCU on Windows when
+    /// `disable_taa` is requested or being undone).
     pub fn apply_with_overlay(
         &self,
         pack: &LoadedDataPack,
@@ -450,20 +463,7 @@ impl PatchEngine {
         self.apply_with_overlay_and_progress(pack, overlay, opts, |_| {})
     }
 
-    pub fn apply_with_progress<F>(
-        &self,
-        pack: &LoadedDataPack,
-        overlay: Option<&CommunityLanguagePack>,
-        opts: &PatchOptions,
-        on_progress: F,
-    ) -> Result<ApplyReport>
-    where
-        F: FnMut(ProgressEvent),
-    {
-        let wrapped = overlay.cloned().map(TranslationOverlay::Community);
-        self.apply_with_overlay_and_progress(pack, wrapped.as_ref(), opts, on_progress)
-    }
-
+    /// `apply_with_overlay` with progress reporting.
     pub fn apply_with_overlay_and_progress<F>(
         &self,
         pack: &LoadedDataPack,
@@ -499,31 +499,6 @@ impl PatchEngine {
     /// Execute a full transactional patch pass with an explicit `PrefsStore` under a single
     /// OS-owned operation lock, persisting file AND settings recovery data into the WAL journal
     /// before mutating any file, `boot.config`, or registry value.
-    pub fn apply_with_prefs<S: PrefsStore>(
-        &self,
-        pack: &LoadedDataPack,
-        overlay: Option<&CommunityLanguagePack>,
-        opts: &PatchOptions,
-        prefs: Option<&mut S>,
-    ) -> Result<ApplyReport> {
-        self.apply_with_prefs_and_progress(pack, overlay, opts, prefs, |_| {})
-    }
-
-    pub fn apply_with_prefs_and_progress<S: PrefsStore, F>(
-        &self,
-        pack: &LoadedDataPack,
-        overlay: Option<&CommunityLanguagePack>,
-        opts: &PatchOptions,
-        prefs: Option<&mut S>,
-        on_progress: F,
-    ) -> Result<ApplyReport>
-    where
-        F: FnMut(ProgressEvent),
-    {
-        let wrapped = overlay.cloned().map(TranslationOverlay::Community);
-        self.apply_with_prefs_overlay_and_progress(pack, wrapped.as_ref(), opts, prefs, on_progress)
-    }
-
     pub fn apply_with_prefs_overlay_and_progress<S: PrefsStore, F>(
         &self,
         pack: &LoadedDataPack,
@@ -585,28 +560,15 @@ impl PatchEngine {
 
         // Capture active package versions under the lock and fail fast if the game updated while patched.
         let observed = observe_active_packages(&self.game_root, &data_dir);
-        if let BuildDrift::GameUpdated {
-            assembly_changed,
-            changed_packages,
-        } = evaluate_build_drift(
+        let drift = evaluate_build_drift(
             prior_receipt.as_ref(),
             Some(assembly_sha256.as_str()),
             &observed.packages,
             &observed.manifest_errors,
-        ) {
-            let mut details = Vec::new();
-            if assembly_changed {
-                details.push("GameAssembly.dll changed".to_string());
-            }
-            for d in &changed_packages {
-                details.push(format!(
-                    "{}: {} -> {}",
-                    d.package, d.receipt_version, d.current_version
-                ));
-            }
+        );
+        if let Some(summary) = drift.change_summary() {
             return Err(PatchError::Recovery(format!(
-                "game installation updated while patched ({}). Run 'ap-patch inspect health' and 'ap-patch repair-cache --retire-stale-receipt' (or launcher/in-game repair) before applying",
-                details.join(", ")
+                "game installation updated while patched ({summary}). Run 'ap-patch inspect health' and 'ap-patch repair-cache --retire-stale-receipt' (or launcher/in-game repair) before applying"
             )));
         }
 
@@ -1023,5 +985,33 @@ mod tests {
         assert_ne!(updated, part_started);
         fs::write(&part, b"chunk-1-and-chunk-2").unwrap();
         assert_ne!(part_started, engine.install_fingerprint());
+    }
+
+    #[test]
+    fn test_change_summary_describes_only_confirmed_updates() {
+        let updated = |assembly_changed, changed_packages| BuildDrift::GameUpdated {
+            assembly_changed,
+            changed_packages,
+        };
+        let package = PackageVersionDrift {
+            package: "default_package".into(),
+            receipt_version: "1".into(),
+            current_version: "2".into(),
+        };
+        assert_eq!(
+            updated(true, vec![package.clone()])
+                .change_summary()
+                .as_deref(),
+            Some("GameAssembly.dll changed, default_package: 1 -> 2")
+        );
+        assert_eq!(
+            updated(false, vec![package]).change_summary().as_deref(),
+            Some("default_package: 1 -> 2")
+        );
+        assert_eq!(BuildDrift::Aligned.change_summary(), None);
+        let unknown = BuildDrift::Unknown {
+            reason: "unreadable".into(),
+        };
+        assert_eq!(unknown.change_summary(), None);
     }
 }

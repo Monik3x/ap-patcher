@@ -1065,7 +1065,7 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         ..PatchOptions::default()
     };
     assert!(engine
-        .apply_with_prefs(&pack, None, &bad_mod_opts, Some(&mut prefs))
+        .apply_with_prefs_overlay_and_progress(&pack, None, &bad_mod_opts, Some(&mut prefs), |_| {})
         .is_err());
 
     let missing_helper_opts = PatchOptions {
@@ -1073,7 +1073,13 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         ..PatchOptions::default()
     };
     assert!(engine
-        .apply_with_prefs(&pack, None, &missing_helper_opts, Some(&mut prefs))
+        .apply_with_prefs_overlay_and_progress(
+            &pack,
+            None,
+            &missing_helper_opts,
+            Some(&mut prefs),
+            |_| {}
+        )
         .is_err());
 
     // Place synthetic managed HybridCLR helper files under LocalLow cache so camera hook can proceed.
@@ -1096,7 +1102,13 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         mob_distance_increase: Some(120),
         optional_features: vec!["no_camera_fade".into(), "disable_camera_smoothing".into()],
     };
-    let apply_report = engine.apply_with_prefs(&pack, None, &opts1, Some(&mut prefs))?;
+    let apply_report = engine.apply_with_prefs_overlay_and_progress(
+        &pack,
+        None,
+        &opts1,
+        Some(&mut prefs),
+        |_| {},
+    )?;
     let async_shaders_after_apply = read_async_shaders(&data_dir.join("boot.config"))?;
 
     // Launcher-checked files must preserve exact byte sizes; raw and in-place manifests stay untouched.
@@ -1153,7 +1165,13 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
         mob_distance_increase: None,
         optional_features: vec!["no_camera_fade".into()],
     };
-    let reapply_report = engine.apply_with_prefs(&pack, None, &opts2, Some(&mut prefs))?;
+    let reapply_report = engine.apply_with_prefs_overlay_and_progress(
+        &pack,
+        None,
+        &opts2,
+        Some(&mut prefs),
+        |_| {},
+    )?;
     assert_eq!(reapply_report.optional_mod_fields_patched, 1);
     assert!(!reapply_report.full_text_hooked);
     assert!(!reapply_report.taa_disabled);
@@ -1173,7 +1191,13 @@ pub fn run_synthetic_self_test(work_dir: &Path) -> Result<SelfTestReport> {
     assert!(!read_async_shaders(&data_dir.join("boot.config"))?);
 
     // 9. Apply again, simulate crash with leftover journal + receipt + lockfile, and verify recover!
-    let _ = engine.apply_with_prefs(&pack, None, &opts1, Some(&mut prefs))?;
+    let _ = engine.apply_with_prefs_overlay_and_progress(
+        &pack,
+        None,
+        &opts1,
+        Some(&mut prefs),
+        |_| {},
+    )?;
     let receipt = engine.tx().load_receipt()?.unwrap();
     let fake_journal = crate::tx::TransactionJournal {
         schema: 1,
@@ -1371,7 +1395,7 @@ mod tests {
             ..PatchOptions::default()
         };
         assert!(engine
-            .apply_with_prefs(&pack, None, &opts, Some(&mut store))
+            .apply_with_prefs_overlay_and_progress(&pack, None, &opts, Some(&mut store), |_| {})
             .is_err());
         // WAL journal MUST exist with taa_backup & prev_async_shaders!
         assert!(engine.tx().has_interrupted_transaction());
@@ -1397,7 +1421,7 @@ mod tests {
 
         // 2. Apply cleanly, then inject failure during restore -> receipt MUST be retained!
         engine
-            .apply_with_prefs(&pack, None, &opts, Some(&mut store))
+            .apply_with_prefs_overlay_and_progress(&pack, None, &opts, Some(&mut store), |_| {})
             .unwrap();
         assert!(engine.tx().load_receipt().unwrap().is_some());
 
@@ -1419,7 +1443,7 @@ mod tests {
         // Apply 1 disables TAA for Account 1 (987654321); then user logs into Account 2 (111222333);
         // Apply 2 must restore Account 1's TAA keys AND disable Account 2's TAA keys!
         engine
-            .apply_with_prefs(&pack, None, &opts, Some(&mut store))
+            .apply_with_prefs_overlay_and_progress(&pack, None, &opts, Some(&mut store), |_| {})
             .unwrap();
         let mut uid2_bin = playerprefs_encode("111222333", &prefs_key).into_bytes();
         uid2_bin.push(0);
@@ -1430,7 +1454,7 @@ mod tests {
         let acct2_36 = playerprefs_reg_key("setting_111222333_36");
         let acct2_42 = playerprefs_reg_key("setting_111222333_42");
         engine
-            .apply_with_prefs(&pack, None, &opts, Some(&mut store))
+            .apply_with_prefs_overlay_and_progress(&pack, None, &opts, Some(&mut store), |_| {})
             .unwrap();
 
         // Account 1 restored to original; Account 2 disabled ("1")!
@@ -1681,7 +1705,7 @@ mod tests {
             enable_graphics: true,
             ..PatchOptions::default()
         };
-        let rep1 = engine.apply(&pack, None, &opts_gfx).unwrap();
+        let rep1 = engine.apply_with_overlay(&pack, None, &opts_gfx).unwrap();
         assert_eq!(rep1.graphics_replaced, 1);
         assert_eq!(fs::read(&boot_path).unwrap(), no_key_boot);
 
@@ -1691,7 +1715,9 @@ mod tests {
             async_shaders: true,
             ..PatchOptions::default()
         };
-        assert!(engine.apply(&pack, None, &opts_grow_boot).is_err());
+        assert!(engine
+            .apply_with_overlay(&pack, None, &opts_grow_boot)
+            .is_err());
 
         // Shipped StreamingAssets pack and manifest must remain untouched; overrides appear under .res/.
         assert_eq!(sha256_hex(&fs::read(&sa_pack_path).unwrap()), orig_sa_sha);
@@ -1725,7 +1751,7 @@ mod tests {
 
         // Re-applying with graphics still enabled is idempotent (reads shipped baseline behind cache override).
         let override_sha1 = sha256_hex(&override_bytes);
-        engine.apply(&pack, None, &opts_gfx).unwrap();
+        engine.apply_with_overlay(&pack, None, &opts_gfx).unwrap();
         assert_eq!(
             sha256_hex(&fs::read(&override_path).unwrap()),
             override_sha1
@@ -1742,7 +1768,9 @@ mod tests {
             enable_graphics: false,
             ..PatchOptions::default()
         };
-        engine.apply(&pack, None, &opts_no_gfx).unwrap();
+        engine
+            .apply_with_overlay(&pack, None, &opts_no_gfx)
+            .unwrap();
         assert!(!override_path.exists());
         assert!(!cache_m_path.exists());
         assert!(!cache_h_path.exists());
@@ -1753,7 +1781,7 @@ mod tests {
         assert_eq!(sha256_hex(&fs::read(&sa_pack_path).unwrap()), orig_sa_sha);
 
         // Re-apply graphics and run full restore -> both overrides removed, shipped files untouched.
-        engine.apply(&pack, None, &opts_gfx).unwrap();
+        engine.apply_with_overlay(&pack, None, &opts_gfx).unwrap();
         assert!(override_path.is_file());
         assert!(cache_m_path.is_file());
         engine.restore().unwrap();
