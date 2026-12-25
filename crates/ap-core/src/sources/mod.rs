@@ -10,7 +10,7 @@ pub use pack::{
     EXTERNAL_SOURCE_FORMAT, EXTERNAL_SOURCE_SCHEMA, KNOWN_TRANSLATION_SOURCES,
 };
 pub use parsers::{
-    parse_kibotl_zip, parse_kowa_lski_layers, parse_ph1_st_files, parse_ruza_lang_files,
+    parse_kibotl_zip, parse_kowa_lski_layers, parse_ph1_st_database, parse_ruza_lang_files,
     KowaRawLayers,
 };
 pub use sync::{
@@ -27,6 +27,7 @@ mod tests {
         BindingRef, CatalogEntry, CatalogIndex, CommunityLanguagePack, CommunityPackEntry,
         TranslationCatalog,
     };
+    use crate::error::PatchError;
     use crate::hash::{sha256_hex, static_ui_catalog_key};
     use crate::vstring::VStringPool;
     use flate2::write::GzEncoder;
@@ -130,26 +131,29 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ph1_st_files() {
-        let translatable = r#"{"id":1495183,"jp":"炎刃","en":"Flame Blade","src":"phist"}"#;
-        let extra = r#"{"jp":"特別","en":"Special","src":"phist"}"#;
-        let ui = r#"{"_comment":"skip","0013e1fb":"Race"}"#;
-        let startup = r#"{"alert_title":"Alert"}"#;
+    fn test_parse_ph1_st_database() {
+        let jsonl = concat!(
+            r#"{"jp":"炎刃","en":"Flame Blade","status":"reviewed","where":["game"]}"#,
+            "\n",
+            r#"{"jp":"特別","en":"Special","status":"machine","keys":{"menu/0013e1fb":"Race","startup/alert_title":"Alert"}}"#,
+            "\n",
+            r#"{"jp":"無視","en":"Ignored","status":"skip"}"#,
+            "\n",
+        );
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "version": "2026.12.21.1",
+            "size": jsonl.len(),
+            "sha256": sha256_hex(jsonl.as_bytes()),
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
 
-        let pack = parse_ph1_st_files(
-            translatable.as_bytes(),
-            extra.as_bytes(),
-            ui.as_bytes(),
-            startup.as_bytes(),
-            "abc123",
-        )
-        .unwrap();
-        assert_eq!(pack.gameplay_by_vstring_id[&1_495_183].text, "Flame Blade");
+        let pack = parse_ph1_st_database(&manifest_bytes, jsonl.as_bytes(), "abc123").unwrap();
         assert_eq!(
-            pack.gameplay_by_vstring_id[&1_495_183]
-                .source_sha256
-                .as_deref(),
-            Some(sha256_hex("炎刃".as_bytes()).as_str())
+            pack.by_source_sha256
+                .get(&sha256_hex("炎刃".as_bytes()))
+                .map(String::as_str),
+            Some("Flame Blade")
         );
         assert_eq!(
             pack.by_source_sha256
@@ -157,8 +161,24 @@ mod tests {
                 .map(String::as_str),
             Some("Special")
         );
+        assert!(!pack
+            .by_source_sha256
+            .contains_key(&sha256_hex("無視".as_bytes())));
         assert_eq!(pack.static_ui_by_entry_id["0013E1FB"].text, "Race");
         assert_eq!(pack.startup_by_key["alert_title"].text, "Alert");
+
+        // Manifest SHA-256 mismatch must fail closed.
+        let bad_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "version": "2026.12.21.1",
+            "size": jsonl.len(),
+            "sha256": "0".repeat(64),
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_ph1_st_database(&bad_manifest, jsonl.as_bytes(), "abc123"),
+            Err(PatchError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]

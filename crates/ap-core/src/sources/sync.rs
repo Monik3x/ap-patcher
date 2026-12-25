@@ -3,7 +3,7 @@ use super::pack::{
     ExternalSourceSummary, TranslationOverlay, TranslationSourceId,
 };
 use super::parsers::{
-    parse_kibotl_zip, parse_kowa_lski_layers, parse_ph1_st_files, parse_ruza_lang_files,
+    parse_kibotl_zip, parse_kowa_lski_layers, parse_ph1_st_database, parse_ruza_lang_files,
     KowaRawLayers, RUZA_SUPPORTED_REVISION,
 };
 use crate::catalog::DataPackSummary;
@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_JSON_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
 const KOWA_LSKI_PROJECT_ID: &str = "89439849";
 
@@ -300,35 +300,23 @@ where
             let sha = resolve_commit(source, revision, || {
                 resolve_github_branch_sha(&agent, "ph1-st", "ap-mod-launcher", "main")
             })?;
-            let raw_base =
-                format!("https://raw.githubusercontent.com/ph1-st/ap-mod-launcher/{sha}/english");
+            let raw_base = format!(
+                "https://raw.githubusercontent.com/ph1-st/ap-mod-launcher/{sha}/translation"
+            );
             on_progress(
-                0.25,
+                0.20,
                 &format!(
-                    "Downloading ph1-st strings.translatable.jsonl ({})...",
+                    "Downloading ph1-st translation/manifest.json ({})...",
                     describe_commit(revision, &sha)
                 ),
             );
-            let translatable = http_get_with_agent(
-                &agent,
-                &format!("{raw_base}/strings.translatable.jsonl"),
-                MAX_JSON_BYTES,
-            )?;
-            on_progress(0.55, "Downloading ph1-st extras, UI, and startup maps...");
-            let extra = http_get_with_agent(
-                &agent,
-                &format!("{raw_base}/strings.extra.jsonl"),
-                4 * 1024 * 1024,
-            )?;
-            let ui_text =
-                http_get_with_agent(&agent, &format!("{raw_base}/ui_text.json"), 4 * 1024 * 1024)?;
-            let startup = http_get_with_agent(
-                &agent,
-                &format!("{raw_base}/startup_text.json"),
-                1024 * 1024,
-            )?;
-            on_progress(0.80, "Compiling ph1-st [en] pack...");
-            let pack = parse_ph1_st_files(&translatable, &extra, &ui_text, &startup, &sha)?;
+            let manifest =
+                http_get_with_agent(&agent, &format!("{raw_base}/manifest.json"), 1024 * 1024)?;
+            on_progress(0.35, "Downloading ph1-st translation/english.jsonl...");
+            let english_jsonl =
+                http_get_with_agent(&agent, &format!("{raw_base}/english.jsonl"), MAX_JSON_BYTES)?;
+            on_progress(0.80, "Verifying and compiling ph1-st [en] pack...");
+            let pack = parse_ph1_st_database(&manifest, &english_jsonl, &sha)?;
             finalize_external_sync(source, language, out_dir, pack, revision, &mut on_progress)
         }
         TranslationSourceId::KowaLski => {

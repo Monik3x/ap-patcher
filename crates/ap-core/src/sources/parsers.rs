@@ -276,114 +276,102 @@ pub fn parse_kibotl_zip(
     })
 }
 
-/// Parse the 4 committed English corpus files from `ph1-st/ap-mod-launcher`.
-pub fn parse_ph1_st_files(
-    translatable_jsonl: &[u8],
-    extra_jsonl: &[u8],
-    ui_text_json: &[u8],
-    startup_text_json: &[u8],
+/// Parse `translation/manifest.json` and `translation/english.jsonl` from `ph1-st/ap-mod-launcher`.
+pub fn parse_ph1_st_database(
+    manifest_json: &[u8],
+    english_jsonl: &[u8],
     upstream_ref: &str,
 ) -> Result<ExternalSourcePack> {
     #[derive(Deserialize)]
-    struct Ph1Row {
-        id: u32,
-        jp: String,
-        en: String,
+    struct Ph1Manifest {
+        schema: u32,
+        version: String,
+        size: u64,
+        sha256: String,
     }
     #[derive(Deserialize)]
-    struct Ph1ExtraRow {
+    struct Ph1Entry {
         jp: String,
         en: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        keys: BTreeMap<String, String>,
     }
 
-    let mut gameplay_by_vstring_id = BTreeMap::new();
+    let manifest: Ph1Manifest = serde_json::from_slice(manifest_json)
+        .map_err(|e| PatchError::Format(format!("ph1-st translation/manifest.json error: {e}")))?;
+    if manifest.schema != 1 {
+        return Err(PatchError::Unsupported(format!(
+            "unsupported ph1-st translation manifest schema {}",
+            manifest.schema
+        )));
+    }
+    if english_jsonl.len() as u64 != manifest.size {
+        return Err(PatchError::Format(format!(
+            "ph1-st translation/english.jsonl size mismatch: manifest declares {} bytes, got {}",
+            manifest.size,
+            english_jsonl.len()
+        )));
+    }
+    let expected_sha = manifest.sha256.to_ascii_lowercase();
+    let actual_sha = sha256_hex(english_jsonl);
+    if actual_sha != expected_sha {
+        return Err(PatchError::ChecksumMismatch {
+            target: "ph1-st translation/english.jsonl".into(),
+            expected: expected_sha,
+            actual: actual_sha,
+        });
+    }
+
     let mut unique_by_sha: HashMap<String, UniqueText> = HashMap::new();
-
-    let trans_str = std::str::from_utf8(translatable_jsonl)
-        .map_err(|e| PatchError::Format(format!("ph1-st strings.translatable.jsonl UTF-8: {e}")))?;
-    for line in trans_str.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let row: Ph1Row = serde_json::from_str(trimmed).map_err(|e| {
-            PatchError::Format(format!("ph1-st strings.translatable.jsonl error: {e}"))
-        })?;
-        if row.jp.is_empty() || !is_usable_translation(&row.jp, &row.en) {
-            continue;
-        }
-        let src_sha = sha256_hex(row.jp.as_bytes());
-        gameplay_by_vstring_id.insert(
-            row.id,
-            SourceTextEntry {
-                source_sha256: Some(src_sha.clone()),
-                text: row.en.clone(),
-            },
-        );
-        record_unambiguous(&mut unique_by_sha, src_sha, &row.en);
-    }
-
-    let extra_str = std::str::from_utf8(extra_jsonl)
-        .map_err(|e| PatchError::Format(format!("ph1-st strings.extra.jsonl UTF-8: {e}")))?;
-    for line in extra_str.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let row: Ph1ExtraRow = serde_json::from_str(trimmed)
-            .map_err(|e| PatchError::Format(format!("ph1-st strings.extra.jsonl error: {e}")))?;
-        if row.jp.is_empty() || !is_usable_translation(&row.jp, &row.en) {
-            continue;
-        }
-        let src_sha = sha256_hex(row.jp.as_bytes());
-        record_unambiguous(&mut unique_by_sha, src_sha, &row.en);
-    }
-
-    let ui_raw: BTreeMap<String, serde_json::Value> = serde_json::from_slice(ui_text_json)?;
     let mut static_ui_by_entry_id = BTreeMap::new();
-    for (k, v) in ui_raw {
-        if k.starts_with('_') {
-            continue;
-        }
-        if let Some(text) = v.as_str() {
-            if !text.is_empty() {
-                static_ui_by_entry_id.insert(
-                    k.to_ascii_uppercase(),
-                    SourceTextEntry {
-                        source_sha256: None,
-                        text: text.to_string(),
-                    },
-                );
-            }
-        }
-    }
-
-    let startup_raw: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(startup_text_json)?;
     let mut startup_by_key = BTreeMap::new();
-    for (k, v) in startup_raw {
-        if k.starts_with('_') {
+
+    let text = std::str::from_utf8(english_jsonl)
+        .map_err(|e| PatchError::Format(format!("ph1-st translation/english.jsonl UTF-8: {e}")))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if let Some(text) = v.as_str() {
-            if !text.is_empty() {
-                startup_by_key.insert(
-                    k,
-                    SourceTextEntry {
-                        source_sha256: None,
-                        text: text.to_string(),
-                    },
-                );
+        let row: Ph1Entry = serde_json::from_str(trimmed).map_err(|e| {
+            PatchError::Format(format!("ph1-st translation/english.jsonl error: {e}"))
+        })?;
+        if row.status == "skip" || row.jp.is_empty() || !is_usable_translation(&row.jp, &row.en) {
+            continue;
+        }
+        let src_sha = sha256_hex(row.jp.as_bytes());
+        record_unambiguous(&mut unique_by_sha, src_sha.clone(), &row.en);
+
+        for (k, v) in row.keys {
+            if !is_usable_translation(&row.jp, &v) {
+                continue;
+            }
+            if let Some(entry_id) = k.strip_prefix("menu/") {
+                if !entry_id.is_empty() {
+                    static_ui_by_entry_id.insert(
+                        entry_id.to_ascii_uppercase(),
+                        SourceTextEntry {
+                            source_sha256: Some(src_sha.clone()),
+                            text: v,
+                        },
+                    );
+                }
+            } else if let Some(startup_key) = k.strip_prefix("startup/") {
+                if !startup_key.is_empty() {
+                    startup_by_key.insert(
+                        startup_key.to_string(),
+                        SourceTextEntry {
+                            source_sha256: Some(src_sha.clone()),
+                            text: v,
+                        },
+                    );
+                }
             }
         }
     }
 
-    let payload_sha256 = combined_sha256(&[
-        translatable_jsonl,
-        extra_jsonl,
-        ui_text_json,
-        startup_text_json,
-    ]);
     let desc = TranslationSourceId::Ph1St.descriptor();
     ensure_non_empty(ExternalSourcePack {
         format: EXTERNAL_SOURCE_FORMAT.into(),
@@ -396,12 +384,15 @@ pub fn parse_ph1_st_files(
             upstream_ref: upstream_ref.into(),
             synced_at_utc: Utc::now().to_rfc3339(),
             license: desc.license.into(),
-            payload_sha256,
-            notes: Some("Curated acedy + phist corpus (strictly subsumes wadorudu/i18n)".into()),
+            payload_sha256: actual_sha,
+            notes: Some(format!(
+                "Unified ph1-st translation database v{} (SHA-256 verified against manifest.json)",
+                manifest.version
+            )),
         },
         vstring_anchors: Vec::new(),
         gameplay_by_table_row: BTreeMap::new(),
-        gameplay_by_vstring_id,
+        gameplay_by_vstring_id: BTreeMap::new(),
         by_source_sha256: finalize_unambiguous(unique_by_sha),
         static_ui_by_entry_id,
         startup_by_key,
