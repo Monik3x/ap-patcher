@@ -2,6 +2,18 @@
 
 Versions follow the workspace version in `Cargo.toml`. Pushing a `v<version>` tag builds and publishes the Windows release.
 
+## [0.9.4] - 2026-12-25
+
+### Changed
+
+- **Updated verified translation source pins and unified `ph1-st` sync.** Bumped pinned upstream commits after live sync verification: `kibotl` to `a7dbfbcc52`, `ph1-st` to `295484eb45` (migrated to the new SHA-256-verified `translation/manifest.json` + `translation/english.jsonl` database, 83.4k exact JP strings + context overrides), `kowa-lski` to `ab23829ae6` (85.0k exact JP strings), and `ruza-lang` to `5b101a3da2` (81.0k gameplay IDs + 3.1k static UI).
+
+### Fixed
+
+- **BestHTTP news-cache recovery with game-cached entries.** Interrupted news publication recovery no longer applies `ap-patcher`'s own strict synthetic response-header check to HTTP entries cached by the game itself, preventing permanent recovery lockouts when `Library.ap_backup` survives a crash.
+- **Manifest error propagation across status, repair, health, and CLI inspect.** Unreadable or corrupt YooAsset package manifests are now reported instead of silently dropped or masked by older valid manifests across `inspect_status`, `apply`, `inspect_health`, `repair_cache`, and `ap-patch inspect {bundle,lrgb,targets}`.
+- **Consistent `boot.config` and `LRGB1001` header parsing.** Unified `boot.config` async-shader parsing between reader and writer on duplicate keys, and shared overflow-checked `LRGB1001` header validation across all table parsers.
+
 ## [0.9.3] - 2026-12-10
 
 ### Fixed
